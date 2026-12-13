@@ -13,9 +13,10 @@ Adheres strictly to:
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends
 
@@ -26,7 +27,11 @@ from app.repositories.progress_repo import (
     ProgressRepository,
     get_progress_repo,
 )
-from app.repositories.question_repo import QuestionRepository, get_question_repo
+from app.repositories.question_repo import (
+    CoursePracticeStats,
+    QuestionRepository,
+    get_question_repo,
+)
 from app.repositories.study_plan_repo import (
     StudyPlanRepository,
     get_study_plan_repo,
@@ -41,6 +46,9 @@ class CourseNotFoundError(ProgressServiceError):
     """Raised when a course is not found or does not belong to the authenticated user."""
 
 
+MasteryStatus = Literal["not_started", "needs_attention", "on_track"]
+
+
 @dataclass
 class CourseProgressDTO:
     """Decoupled DTO representing progress for an individual course."""
@@ -53,6 +61,9 @@ class CourseProgressDTO:
     progress_percent: float
     risk_status: str
     last_calculated_at: datetime
+    mastered_chapters: int = 0
+    total_chapters: int = 0
+    mastery_status: MasteryStatus = "not_started"
 
 
 @dataclass
@@ -66,6 +77,9 @@ class DashboardProgressDTO:
     overdue_count: int
     courses: list[CourseProgressDTO]
     upcoming_urgent_deadlines: int
+    not_started_count: int = 0
+    needs_attention_count: int = 0
+    mastery_on_track_count: int = 0
 
 
 class ProgressService:
@@ -148,19 +162,55 @@ class ProgressService:
         exams: list[Exam],
         now: datetime,
         seven_days_later: datetime,
-        practice_counts: tuple[int, int] = (0, 0),
-    ) -> dict[str, Any]:
-        """Compute blended completion percentage and risk classification for a course."""
-        study_items_total, study_items_completed = study_counts
-        practice_total, practice_completed = practice_counts
+        practice_counts: CoursePracticeStats | tuple[int, int] = (0, 0),
+        overdue_items_count: int = 0,
+    ) -> tuple[dict[str, Any], int, int, MasteryStatus]:
+        """Compute chapter-mastery blended completion percentage, DB risk_status, and mastery_status.
 
-        total_tasks = study_items_total + practice_total
-        completed_tasks = study_items_completed + practice_completed
-        if total_tasks > 0:
-            raw_percent = (completed_tasks / total_tasks) * 100.0
+        Returns ``(db_upsert_row, mastered_chapters, total_chapters, mastery_status)`` so DB persistence
+        keeps the existing schema & check constraints untouched while API responses expose mastery fields.
+        """
+        study_items_total, study_items_completed = study_counts
+        if isinstance(practice_counts, CoursePracticeStats):
+            practice_total = practice_counts.practice_total
+            practice_completed = practice_counts.practice_completed
+            total_chapters = max(0, int(practice_counts.total_chapters))
+            chapter_best_scores = practice_counts.chapter_best_scores
+        else:
+            practice_total, practice_completed = practice_counts
+            total_chapters = 0
+            chapter_best_scores = {}
+
+        clamped_scores = {
+            ch_idx: min(1.0, max(0.0, float(score)))
+            for ch_idx, score in chapter_best_scores.items()
+        }
+        mastered_chapters = sum(1 for score in clamped_scores.values() if score >= 0.75)
+        if total_chapters > 0:
+            mastered_chapters = min(mastered_chapters, total_chapters)
+
+        has_weak_chapter = any(score < 0.60 for score in clamped_scores.values())
+        has_overdue_items = overdue_items_count > 0
+
+        if total_chapters > 0:
+            mastery_sum = sum(
+                1.0 if score >= 0.75 else score for score in clamped_scores.values()
+            )
+            chapter_mastery_ratio = min(1.0, max(0.0, mastery_sum / total_chapters))
+            if study_items_total > 0:
+                study_ratio = min(1.0, max(0.0, study_items_completed / study_items_total))
+                raw_percent = (0.7 * chapter_mastery_ratio + 0.3 * study_ratio) * 100.0
+            else:
+                raw_percent = chapter_mastery_ratio * 100.0
             progress_percent = round(min(100.0, max(0.0, raw_percent)), 2)
         else:
-            progress_percent = 0.0
+            total_tasks = study_items_total + practice_total
+            completed_tasks = study_items_completed + practice_completed
+            if total_tasks > 0:
+                raw_percent = (completed_tasks / total_tasks) * 100.0
+                progress_percent = round(min(100.0, max(0.0, raw_percent)), 2)
+            else:
+                progress_percent = 0.0
 
         has_exam_within_7_days = any(
             now
@@ -169,12 +219,25 @@ class ProgressService:
             for e in exams
         )
 
-        if progress_percent < 50.0 and has_exam_within_7_days:
+        # DB risk_status strictly obeys ck_course_progress_risk ('on_track', 'at_risk', 'overdue')
+        if has_weak_chapter or (progress_percent < 50.0 and has_exam_within_7_days):
             risk_status = "at_risk"
         else:
             risk_status = "on_track"
 
-        return {
+        # Single Source of Truth mastery_status for Dashboard UI
+        if (
+            has_weak_chapter
+            or has_overdue_items
+            or (has_exam_within_7_days and (progress_percent < 75.0 or practice_completed == 0))
+        ):
+            mastery_status: MasteryStatus = "needs_attention"
+        elif progress_percent == 0.0 and practice_completed == 0:
+            mastery_status = "not_started"
+        else:
+            mastery_status = "on_track"
+
+        db_row = {
             "user_id": user_id,
             "course_id": course.id,
             "study_items_total": study_items_total,
@@ -182,6 +245,7 @@ class ProgressService:
             "progress_percent": progress_percent,
             "risk_status": risk_status,
         }
+        return db_row, mastered_chapters, total_chapters, mastery_status
 
     async def calculate_course_progress(
         self, user_id: uuid.UUID, course_id: uuid.UUID
@@ -199,10 +263,15 @@ class ProgressService:
         study_counts_map = await self.study_plan_repo.get_item_counts_by_courses(
             user_id=user_id, course_ids=[course_id]
         )
+        overdue_counts_map: dict[uuid.UUID, int] = {}
+        if hasattr(self.study_plan_repo, "get_overdue_item_counts_by_courses"):
+            overdue_counts_map = await self.study_plan_repo.get_overdue_item_counts_by_courses(
+                user_id=user_id, course_ids=[course_id], now=now
+            )
         exams_map = await self.exam_repo.list_upcoming_by_courses(
             user_id=user_id, course_ids=[course_id], from_dt=now
         )
-        practice_counts_map: dict[uuid.UUID, tuple[int, int]] = {}
+        practice_counts_map: Mapping[uuid.UUID, CoursePracticeStats | tuple[int, int]] = {}
         if self.question_repo is not None and hasattr(
             self.question_repo, "get_practice_completion_by_courses"
         ):
@@ -210,14 +279,15 @@ class ProgressService:
                 user_id=user_id, course_ids=[course_id]
             )
 
-        metrics = self._evaluate_course_metrics(
+        metrics, mastered_chapters, total_chapters, mastery_status = self._evaluate_course_metrics(
             user_id=user_id,
             course=course,
             study_counts=study_counts_map.get(course_id, (0, 0)),
             exams=exams_map.get(course_id, []),
             now=now,
             seven_days_later=seven_days_later,
-            practice_counts=practice_counts_map.get(course_id, (0, 0)),
+            practice_counts=practice_counts_map.get(course_id, CoursePracticeStats()),
+            overdue_items_count=overdue_counts_map.get(course_id, 0),
         )
 
         progress = await self.progress_repo.upsert_course_progress(**metrics)
@@ -238,6 +308,9 @@ class ProgressService:
             progress_percent=float(progress.progress_percent),
             risk_status=progress.risk_status,
             last_calculated_at=progress.last_calculated_at,
+            mastered_chapters=mastered_chapters,
+            total_chapters=total_chapters,
+            mastery_status=mastery_status,
         )
 
     async def _recalculate_all_with_context(
@@ -263,10 +336,15 @@ class ProgressService:
         study_counts_by_course = await self.study_plan_repo.get_item_counts_by_courses(
             user_id=user_id, course_ids=course_ids
         )
+        overdue_counts_by_course: dict[uuid.UUID, int] = {}
+        if hasattr(self.study_plan_repo, "get_overdue_item_counts_by_courses"):
+            overdue_counts_by_course = await self.study_plan_repo.get_overdue_item_counts_by_courses(
+                user_id=user_id, course_ids=course_ids, now=now
+            )
         exams_by_course = await self.exam_repo.list_upcoming_by_courses(
             user_id=user_id, course_ids=course_ids, from_dt=now
         )
-        practice_counts_by_course: dict[uuid.UUID, tuple[int, int]] = {}
+        practice_counts_by_course: Mapping[uuid.UUID, CoursePracticeStats | tuple[int, int]] = {}
         if self.question_repo is not None and hasattr(
             self.question_repo, "get_practice_completion_by_courses"
         ):
@@ -276,18 +354,22 @@ class ProgressService:
                 )
             )
 
-        upsert_rows = [
-            self._evaluate_course_metrics(
+        upsert_rows: list[dict[str, Any]] = []
+        chapter_meta_by_course: dict[uuid.UUID, tuple[int, int, MasteryStatus]] = {}
+        for course in courses:
+            db_row, mastered_ch, total_ch, mastery_st = self._evaluate_course_metrics(
                 user_id=user_id,
                 course=course,
                 study_counts=study_counts_by_course.get(course.id, (0, 0)),
                 exams=exams_by_course.get(course.id, []),
                 now=now,
                 seven_days_later=seven_days_later,
-                practice_counts=practice_counts_by_course.get(course.id, (0, 0)),
+                practice_counts=practice_counts_by_course.get(course.id, CoursePracticeStats()),
+                overdue_items_count=overdue_counts_by_course.get(course.id, 0),
             )
-            for course in courses
-        ]
+            upsert_rows.append(db_row)
+            chapter_meta_by_course[course.id] = (mastered_ch, total_ch, mastery_st)
+
         progress_by_course = await self.progress_repo.bulk_upsert_course_progress(
             upsert_rows
         )
@@ -302,6 +384,9 @@ class ProgressService:
                 progress_percent=float(progress_by_course[course.id].progress_percent),
                 risk_status=progress_by_course[course.id].risk_status,
                 last_calculated_at=progress_by_course[course.id].last_calculated_at,
+                mastered_chapters=chapter_meta_by_course[course.id][0],
+                total_chapters=chapter_meta_by_course[course.id][1],
+                mastery_status=chapter_meta_by_course[course.id][2],
             )
             for course in courses
         ]
@@ -346,6 +431,13 @@ class ProgressService:
         on_track_count = sum(1 for c in courses_progress if c.risk_status == "on_track")
         at_risk_count = sum(1 for c in courses_progress if c.risk_status == "at_risk")
         overdue_count = sum(1 for c in courses_progress if c.risk_status == "overdue")
+        not_started_count = sum(1 for c in courses_progress if c.mastery_status == "not_started")
+        needs_attention_count = sum(
+            1 for c in courses_progress if c.mastery_status == "needs_attention"
+        )
+        mastery_on_track_count = sum(
+            1 for c in courses_progress if c.mastery_status == "on_track"
+        )
 
         urgent_exams = 0
         for course_exams in exams_by_course.values():
@@ -364,6 +456,9 @@ class ProgressService:
             overdue_count=overdue_count,
             courses=courses_progress,
             upcoming_urgent_deadlines=urgent_exams,
+            not_started_count=not_started_count,
+            needs_attention_count=needs_attention_count,
+            mastery_on_track_count=mastery_on_track_count,
         )
 
 

@@ -9,6 +9,7 @@ Adheres strictly to:
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass, field
 from typing import Annotated, Any
 
 from fastapi import Depends
@@ -31,6 +32,16 @@ from app.repositories.course_repo import Course
 # ---------------------------------------------------------------------------
 # Repository Implementation
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CoursePracticeStats:
+    """Aggregated practice completion, chapter count, and per-chapter best graded scores [0.0, 1.0]."""
+
+    practice_total: int = 0
+    practice_completed: int = 0
+    total_chapters: int = 0
+    chapter_best_scores: dict[int, float] = field(default_factory=dict)
 
 
 class QuestionRepository:
@@ -263,15 +274,32 @@ class QuestionRepository:
         self,
         user_id: uuid.UUID,
         course_ids: list[uuid.UUID],
-    ) -> dict[uuid.UUID, tuple[int, int]]:
-        """Return (total_active_banks, graded_banks_count) keyed by course_id."""
+    ) -> dict[uuid.UUID, CoursePracticeStats]:
+        """Return practice completion, total_chapters, and per-chapter best graded score [0.0, 1.0]."""
         if not course_ids or not getattr(self, "session", None):
             return {}
-        from app.repositories.practice_repo import PracticeAttempt
+        from app.models.practice import PracticeAnswerResult, PracticeAttempt
+
+        chapter_rows = (
+            await self.session.execute(
+                select(CourseChapter.course_id, CourseChapter.chapter_index).where(
+                    CourseChapter.user_id == user_id,
+                    CourseChapter.course_id.in_(course_ids),
+                )
+            )
+        ).all()
+        valid_chapters_by_course: dict[uuid.UUID, set[int]] = {cid: set() for cid in course_ids}
+        for cid, ch_idx in chapter_rows:
+            if cid is not None and ch_idx is not None:
+                valid_chapters_by_course.setdefault(cid, set()).add(int(ch_idx))
 
         bank_rows = (
             await self.session.execute(
-                select(QuestionBank.id, QuestionBank.course_id).where(
+                select(
+                    QuestionBank.id,
+                    QuestionBank.course_id,
+                    QuestionBank.chapter_index,
+                ).where(
                     QuestionBank.user_id == user_id,
                     QuestionBank.course_id.in_(course_ids),
                     QuestionBank.status == "ACTIVE",
@@ -279,36 +307,125 @@ class QuestionRepository:
                 )
             )
         ).all()
+
+        totals: dict[uuid.UUID, int] = {cid: 0 for cid in course_ids}
+        completed: dict[uuid.UUID, int] = {cid: 0 for cid in course_ids}
+        chapter_best_scores: dict[uuid.UUID, dict[int, float]] = {cid: {} for cid in course_ids}
+
         if not bank_rows:
-            return {cid: (0, 0) for cid in course_ids}
+            return {
+                cid: CoursePracticeStats(
+                    practice_total=0,
+                    practice_completed=0,
+                    total_chapters=len(valid_chapters_by_course.get(cid, set())),
+                    chapter_best_scores={},
+                )
+                for cid in course_ids
+            }
 
         bank_to_course: dict[uuid.UUID, uuid.UUID] = {}
-        totals: dict[uuid.UUID, int] = {cid: 0 for cid in course_ids}
-        for bank_id, cid in bank_rows:
-            if cid is None:
+        bank_to_chapter: dict[uuid.UUID, int | None] = {}
+        for bank_id, row_course_id, row_ch_idx in bank_rows:
+            if row_course_id is None:
                 continue
-            bank_to_course[bank_id] = cid
-            totals[cid] = totals.get(cid, 0) + 1
+            bank_to_course[bank_id] = row_course_id
+            bank_to_chapter[bank_id] = int(row_ch_idx) if row_ch_idx is not None else None
+            totals[row_course_id] = totals.get(row_course_id, 0) + 1
 
-        graded_bank_ids = (
-            await self.session.scalars(
-                select(PracticeAttempt.question_bank_id)
-                .where(
+        attempt_rows = (
+            await self.session.execute(
+                select(
+                    PracticeAttempt.id,
+                    PracticeAttempt.question_bank_id,
+                    PracticeAttempt.total_score,
+                    PracticeAttempt.max_score,
+                ).where(
                     PracticeAttempt.user_id == user_id,
                     PracticeAttempt.question_bank_id.in_(list(bank_to_course.keys())),
                     PracticeAttempt.status == "graded",
                 )
-                .distinct()
             )
         ).all()
 
-        completed: dict[uuid.UUID, int] = {cid: 0 for cid in course_ids}
-        for b_id in graded_bank_ids:
-            cid = bank_to_course.get(b_id)
-            if cid is not None:
-                completed[cid] = completed.get(cid, 0) + 1
+        graded_bank_ids: set[uuid.UUID] = set()
+        multi_chapter_attempt_to_course: dict[uuid.UUID, uuid.UUID] = {}
 
-        return {cid: (totals.get(cid, 0), completed.get(cid, 0)) for cid in course_ids}
+        def _record_chapter_score(cid: uuid.UUID, ch_idx: int, raw_score: float) -> None:
+            valid_indices = valid_chapters_by_course.get(cid, set())
+            if valid_indices and ch_idx not in valid_indices:
+                return
+            norm = min(1.0, max(0.0, raw_score))
+            course_scores = chapter_best_scores.setdefault(cid, {})
+            prev = course_scores.get(ch_idx)
+            if prev is None or norm > prev:
+                course_scores[ch_idx] = norm
+
+        for attempt_id, b_id, total_score, max_score in attempt_rows:
+            attempt_course_id = bank_to_course.get(b_id)
+            if attempt_course_id is None:
+                continue
+            graded_bank_ids.add(b_id)
+            bank_ch_idx = bank_to_chapter.get(b_id)
+            if bank_ch_idx is not None:
+                if total_score is not None and max_score is not None and float(max_score) > 0:
+                    _record_chapter_score(
+                        attempt_course_id,
+                        bank_ch_idx,
+                        float(total_score) / float(max_score),
+                    )
+            else:
+                multi_chapter_attempt_to_course[attempt_id] = attempt_course_id
+
+        for b_id in graded_bank_ids:
+            graded_course_id = bank_to_course.get(b_id)
+            if graded_course_id is not None:
+                completed[graded_course_id] = completed.get(graded_course_id, 0) + 1
+
+        if multi_chapter_attempt_to_course:
+            answer_chapter_rows = (
+                await self.session.execute(
+                    select(
+                        PracticeAnswerResult.attempt_id,
+                        Question.chapter_index,
+                        func.sum(PracticeAnswerResult.score),
+                        func.sum(PracticeAnswerResult.max_score),
+                    )
+                    .join(Question, Question.id == PracticeAnswerResult.question_id)
+                    .where(
+                        PracticeAnswerResult.attempt_id.in_(
+                            list(multi_chapter_attempt_to_course.keys())
+                        ),
+                        Question.chapter_index.is_not(None),
+                        PracticeAnswerResult.score.is_not(None),
+                        PracticeAnswerResult.max_score.is_not(None),
+                    )
+                    .group_by(PracticeAnswerResult.attempt_id, Question.chapter_index)
+                )
+            ).all()
+            for attempt_id, ans_ch_idx, sum_score, sum_max in answer_chapter_rows:
+                ans_course_id = multi_chapter_attempt_to_course.get(attempt_id)
+                if (
+                    ans_course_id is not None
+                    and ans_ch_idx is not None
+                    and sum_score is not None
+                    and sum_max is not None
+                    and float(sum_max) > 0
+                ):
+                    _record_chapter_score(
+                        ans_course_id,
+                        int(ans_ch_idx),
+                        float(sum_score) / float(sum_max),
+                    )
+
+        return {
+            cid: CoursePracticeStats(
+                practice_total=totals.get(cid, 0),
+                practice_completed=completed.get(cid, 0),
+                total_chapters=len(valid_chapters_by_course.get(cid, set())),
+                chapter_best_scores=chapter_best_scores.get(cid, {}),
+            )
+            for cid in course_ids
+        }
 
     async def update_bank_fields(
         self,

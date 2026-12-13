@@ -1122,3 +1122,565 @@ async def test_dashboard_uses_single_batched_pass_without_per_course_reload(
     assert dashboard.total_courses == 5
     assert dashboard.upcoming_urgent_deadlines == 5
     assert get_by_id_calls == 0
+
+
+# ---------------------------------------------------------------------------
+# 6. Chapter Mastery Formula & Edge-Case Tests
+# ---------------------------------------------------------------------------
+
+
+class _FakeQuestionStatsRepo:
+    """In-memory stub for QuestionRepository.get_practice_completion_by_courses."""
+
+    def __init__(self, stats_by_course: dict[uuid.UUID, Any]) -> None:
+        self._stats = stats_by_course
+
+    async def get_practice_completion_by_courses(
+        self,
+        user_id: uuid.UUID,
+        course_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, Any]:
+        from app.repositories.question_repo import CoursePracticeStats
+
+        return {cid: self._stats.get(cid, CoursePracticeStats()) for cid in course_ids}
+
+
+@pytest.mark.asyncio
+async def test_chapter_mastery_blended_with_study_plan_and_weak_chapter_at_risk(
+    fake_progress_repo: FakeProgressRepository,
+    fake_course_repo: FakeCourseRepository,
+    fake_plan_repo: FakeStudyPlanRepository,
+    fake_exam_repo: FakeExamRepository,
+    student_a: User,
+) -> None:
+    """6 chapters, Ch 1 graded 57% (weak < 60%), 0/1 study item -> 6.65%, 0/6 mastered, at_risk."""
+    from app.repositories.question_repo import CoursePracticeStats
+
+    course = await fake_course_repo.create(
+        user_id=student_a.id, name="Tư tưởng Hồ Chí Minh", course_code="POS361"
+    )
+    now = datetime.now(UTC)
+    plan = await fake_plan_repo.create_plan(
+        user_id=student_a.id,
+        name="POS361 Plan",
+        start_date=date.today(),
+        end_date=date.today() + timedelta(days=14),
+    )
+    await fake_plan_repo.add_items(
+        plan_id=plan.id,
+        items_data=[
+            {
+                "course_id": course.id,
+                "title": "Ôn bù Chương 1",
+                "scheduled_start": now + timedelta(days=1),
+                "status": "pending",
+            }
+        ],
+    )
+
+    q_repo = _FakeQuestionStatsRepo(
+        {
+            course.id: CoursePracticeStats(
+                practice_total=1,
+                practice_completed=1,
+                total_chapters=6,
+                chapter_best_scores={1: 0.57},
+            )
+        }
+    )
+    svc = ProgressService(
+        progress_repo=fake_progress_repo,
+        course_repo=fake_course_repo,
+        study_plan_repo=fake_plan_repo,
+        exam_repo=fake_exam_repo,
+        question_repo=q_repo,  # type: ignore[arg-type]
+    )
+
+    dto = await svc.calculate_course_progress(user_id=student_a.id, course_id=course.id)
+    assert dto.total_chapters == 6
+    assert dto.mastered_chapters == 0
+    assert dto.progress_percent == 6.65
+    assert dto.risk_status == "at_risk"
+
+
+@pytest.mark.asyncio
+async def test_chapter_mastery_threshold_75_counts_as_full_and_blends_70_30(
+    fake_progress_repo: FakeProgressRepository,
+    fake_course_repo: FakeCourseRepository,
+    fake_plan_repo: FakeStudyPlanRepository,
+    fake_exam_repo: FakeExamRepository,
+    student_a: User,
+) -> None:
+    """Ch >= 0.75 counts as 1.0, Ch < 0.75 counts as raw score; blended 70/30 with study items."""
+    from app.repositories.question_repo import CoursePracticeStats
+
+    course = await fake_course_repo.create(
+        user_id=student_a.id, name="POS361", course_code="POS361"
+    )
+    now = datetime.now(UTC)
+    plan = await fake_plan_repo.create_plan(
+        user_id=student_a.id,
+        name="Plan",
+        start_date=date.today(),
+        end_date=date.today() + timedelta(days=14),
+    )
+    await fake_plan_repo.add_items(
+        plan_id=plan.id,
+        items_data=[
+            {"course_id": course.id, "title": "S1", "scheduled_start": now + timedelta(days=1), "status": "completed"},
+            {"course_id": course.id, "title": "S2", "scheduled_start": now + timedelta(days=2), "status": "pending"},
+        ],
+    )
+
+    q_repo = _FakeQuestionStatsRepo(
+        {
+            course.id: CoursePracticeStats(
+                practice_total=2,
+                practice_completed=2,
+                total_chapters=6,
+                chapter_best_scores={1: 0.80, 2: 0.60},
+            )
+        }
+    )
+    svc = ProgressService(
+        progress_repo=fake_progress_repo,
+        course_repo=fake_course_repo,
+        study_plan_repo=fake_plan_repo,
+        exam_repo=fake_exam_repo,
+        question_repo=q_repo,  # type: ignore[arg-type]
+    )
+
+    dto = await svc.calculate_course_progress(user_id=student_a.id, course_id=course.id)
+    # chapter_mastery_ratio = (1.0 + 0.60) / 6 = 0.266666...
+    # progress = round((0.7 * 1.6/6 + 0.3 * 0.5) * 100, 2) = 33.67
+    assert dto.total_chapters == 6
+    assert dto.mastered_chapters == 1
+    assert dto.progress_percent == 33.67
+    assert dto.risk_status == "on_track"
+
+
+@pytest.mark.asyncio
+async def test_chapter_mastery_edge_cases_zero_study_items_and_no_attempts(
+    fake_progress_repo: FakeProgressRepository,
+    fake_course_repo: FakeCourseRepository,
+    fake_plan_repo: FakeStudyPlanRepository,
+    fake_exam_repo: FakeExamRepository,
+    student_a: User,
+) -> None:
+    """Verify edge cases: study_items_total == 0, total_chapters == 0, and no graded attempts."""
+    from app.repositories.question_repo import CoursePracticeStats
+
+    c_no_study = await fake_course_repo.create(
+        user_id=student_a.id, name="No Study Plan", course_code="NS1"
+    )
+    c_no_attempts = await fake_course_repo.create(
+        user_id=student_a.id, name="No Attempts", course_code="NA1"
+    )
+    c_no_chapters = await fake_course_repo.create(
+        user_id=student_a.id, name="No Chapters", course_code="NC1"
+    )
+
+    q_repo = _FakeQuestionStatsRepo(
+        {
+            c_no_study.id: CoursePracticeStats(
+                practice_total=2,
+                practice_completed=2,
+                total_chapters=4,
+                chapter_best_scores={1: 0.75, 2: 0.50},
+            ),
+            c_no_attempts.id: CoursePracticeStats(
+                practice_total=0,
+                practice_completed=0,
+                total_chapters=6,
+                chapter_best_scores={},
+            ),
+            c_no_chapters.id: CoursePracticeStats(
+                practice_total=0,
+                practice_completed=0,
+                total_chapters=0,
+                chapter_best_scores={},
+            ),
+        }
+    )
+    svc = ProgressService(
+        progress_repo=fake_progress_repo,
+        course_repo=fake_course_repo,
+        study_plan_repo=fake_plan_repo,
+        exam_repo=fake_exam_repo,
+        question_repo=q_repo,  # type: ignore[arg-type]
+    )
+
+    dashboard = await svc.get_dashboard(user_id=student_a.id)
+    by_id = {c.course_id: c for c in dashboard.courses}
+
+    # study_items_total == 0, 4 chapters: (1.0 + 0.5) / 4 = 37.5%, 1 mastered, at_risk (0.50 < 0.60)
+    assert by_id[c_no_study.id].total_chapters == 4
+    assert by_id[c_no_study.id].mastered_chapters == 1
+    assert by_id[c_no_study.id].progress_percent == 37.5
+    assert by_id[c_no_study.id].risk_status == "at_risk"
+
+    # total_chapters == 6, no attempts, no study items -> 0.0%, 0/6, on_track
+    assert by_id[c_no_attempts.id].total_chapters == 6
+    assert by_id[c_no_attempts.id].mastered_chapters == 0
+    assert by_id[c_no_attempts.id].progress_percent == 0.0
+    assert by_id[c_no_attempts.id].risk_status == "on_track"
+
+    # total_chapters == 0, no study items, no banks -> 0.0%, 0/0, on_track
+    assert by_id[c_no_chapters.id].total_chapters == 0
+    assert by_id[c_no_chapters.id].mastered_chapters == 0
+    assert by_id[c_no_chapters.id].progress_percent == 0.0
+    assert by_id[c_no_chapters.id].risk_status == "on_track"
+
+
+@pytest.mark.asyncio
+async def test_api_dashboard_includes_mastered_and_total_chapters(
+    fake_user_repo: FakeUserRepository,
+    fake_course_repo: FakeCourseRepository,
+    fake_plan_repo: FakeStudyPlanRepository,
+    fake_exam_repo: FakeExamRepository,
+    fake_progress_repo: FakeProgressRepository,
+    student_a: User,
+) -> None:
+    """GET /api/v1/progress/dashboard exposes mastered_chapters and total_chapters alongside legacy fields."""
+    from app.repositories.question_repo import CoursePracticeStats
+
+    course = await fake_course_repo.create(
+        user_id=student_a.id, name="POS361", course_code="POS361"
+    )
+    q_repo = _FakeQuestionStatsRepo(
+        {
+            course.id: CoursePracticeStats(
+                practice_total=2,
+                practice_completed=2,
+                total_chapters=6,
+                chapter_best_scores={1: 0.90, 2: 0.75, 3: 0.40},
+            )
+        }
+    )
+    svc = ProgressService(
+        progress_repo=fake_progress_repo,
+        course_repo=fake_course_repo,
+        study_plan_repo=fake_plan_repo,
+        exam_repo=fake_exam_repo,
+        question_repo=q_repo,  # type: ignore[arg-type]
+    )
+
+    app.dependency_overrides[get_user_repo] = lambda: fake_user_repo
+    app.dependency_overrides[get_progress_service] = lambda: svc
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            resp = await ac.get("/api/v1/progress/dashboard", headers=make_auth_header(student_a.id))
+            assert resp.status_code == 200
+            item = resp.json()["data"]["courses"][0]
+            assert item["mastered_chapters"] == 2
+            assert item["total_chapters"] == 6
+            # (1.0 + 1.0 + 0.4) / 6 = 40.0%
+            assert item["progress_percent"] == 40.0
+            assert item["risk_status"] == "at_risk"
+            # Legacy fields preserved
+            assert item["study_items_total"] == 0
+            assert item["study_items_completed"] == 0
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.asyncio
+async def test_question_repo_get_practice_completion_best_scores_and_multi_chapter() -> None:
+    """QuestionRepository.get_practice_completion_by_courses computes total_chapters and best normalized score."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from app.repositories.question_repo import QuestionRepository
+
+    user_id = uuid.uuid4()
+    course_id = uuid.uuid4()
+    bank_ch1 = uuid.uuid4()
+    bank_multi = uuid.uuid4()
+    att_ch1_low = uuid.uuid4()
+    att_ch1_high = uuid.uuid4()
+    att_multi = uuid.uuid4()
+
+    res_chapters = MagicMock()
+    res_chapters.all.return_value = [(course_id, 1), (course_id, 2), (course_id, 3)]
+
+    res_banks = MagicMock()
+    res_banks.all.return_value = [
+        (bank_ch1, course_id, 1),
+        (bank_multi, course_id, None),
+    ]
+
+    res_attempts = MagicMock()
+    res_attempts.all.return_value = [
+        (att_ch1_low, bank_ch1, 5.0, 10.0),   # 0.50
+        (att_ch1_high, bank_ch1, 8.5, 10.0),  # 0.85 -> wins for ch 1
+        (att_multi, bank_multi, 7.0, 10.0),   # multi-chapter bank -> resolved per question chapter
+    ]
+
+    res_answers = MagicMock()
+    res_answers.all.return_value = [
+        (att_multi, 2, 6.0, 10.0),   # 0.60 for ch 2
+        (att_multi, 99, 10.0, 10.0),  # orphan chapter not in course_chapters -> ignored
+    ]
+
+    session = MagicMock()
+    session.execute = AsyncMock(side_effect=[res_chapters, res_banks, res_attempts, res_answers])
+
+    repo = QuestionRepository(session=session)
+    stats_map = await repo.get_practice_completion_by_courses(
+        user_id=user_id, course_ids=[course_id]
+    )
+
+    stats = stats_map[course_id]
+    assert stats.total_chapters == 3
+    assert stats.practice_total == 2
+    assert stats.practice_completed == 2
+    assert stats.chapter_best_scores == {1: 0.85, 2: 0.6}
+
+
+@pytest.mark.asyncio
+async def test_mastery_status_single_source_of_truth_classification_and_dashboard_counts(
+    fake_user_repo: FakeUserRepository,
+    fake_progress_repo: FakeProgressRepository,
+    fake_course_repo: FakeCourseRepository,
+    fake_plan_repo: FakeStudyPlanRepository,
+    fake_exam_repo: FakeExamRepository,
+    student_a: User,
+) -> None:
+    """Verify mastery_status ('not_started', 'needs_attention', 'on_track') and dashboard counts."""
+    from app.repositories.question_repo import CoursePracticeStats
+
+    now = datetime.now(UTC)
+
+    # 1. not_started: 0% progress, 0 practice completed, future study plan item, no exam in 7 days
+    c_not_started = await fake_course_repo.create(
+        user_id=student_a.id, name="Not Started", course_code="NS0"
+    )
+    # 2. needs_attention (overdue study item even with 0% attempts)
+    c_overdue = await fake_course_repo.create(
+        user_id=student_a.id, name="Overdue Plan", course_code="OD1"
+    )
+    # 3. needs_attention (exam within 7 days and progress_percent < 75%)
+    c_urgent_exam = await fake_course_repo.create(
+        user_id=student_a.id, name="Urgent Exam", course_code="UE1"
+    )
+    await fake_exam_repo.create(
+        course_id=c_urgent_exam.id, title="Final Exam", exam_at=now + timedelta(days=3)
+    )
+    # 4. needs_attention (weak chapter < 0.60)
+    c_weak_ch = await fake_course_repo.create(
+        user_id=student_a.id, name="Weak Chapter", course_code="WC1"
+    )
+    # 5. on_track: 0 < progress_percent < 50% (e.g. Ch1 >= 75%), no weak chapter, no overdue, no urgent exam
+    c_on_track_low = await fake_course_repo.create(
+        user_id=student_a.id, name="On Track Ch1", course_code="OT1"
+    )
+    # 6. on_track: progress_percent >= 75% even with exam within 7 days
+    c_on_track_exam = await fake_course_repo.create(
+        user_id=student_a.id, name="Ready For Exam", course_code="OT2"
+    )
+    await fake_exam_repo.create(
+        course_id=c_on_track_exam.id, title="Midterm", exam_at=now + timedelta(days=4)
+    )
+
+    plan = await fake_plan_repo.create_plan(
+        user_id=student_a.id,
+        name="Mastery Plan",
+        start_date=date.today() - timedelta(days=3),
+        end_date=date.today() + timedelta(days=14),
+    )
+    await fake_plan_repo.add_items(
+        plan_id=plan.id,
+        items_data=[
+            {
+                "course_id": c_not_started.id,
+                "title": "Future item",
+                "scheduled_start": now + timedelta(days=2),
+                "scheduled_end": now + timedelta(days=3),
+                "status": "pending",
+            },
+            {
+                "course_id": c_overdue.id,
+                "title": "Overdue item",
+                "scheduled_start": now - timedelta(days=2),
+                "scheduled_end": now - timedelta(days=1),
+                "status": "pending",
+            },
+        ],
+    )
+
+    q_repo = _FakeQuestionStatsRepo(
+        {
+            c_not_started.id: CoursePracticeStats(total_chapters=3),
+            c_overdue.id: CoursePracticeStats(total_chapters=3),
+            c_urgent_exam.id: CoursePracticeStats(
+                practice_total=1,
+                practice_completed=1,
+                total_chapters=2,
+                chapter_best_scores={1: 0.80},  # 50% (< 75%)
+            ),
+            c_weak_ch.id: CoursePracticeStats(
+                practice_total=1,
+                practice_completed=1,
+                total_chapters=2,
+                chapter_best_scores={1: 0.57},
+            ),
+            c_on_track_low.id: CoursePracticeStats(
+                practice_total=1,
+                practice_completed=1,
+                total_chapters=6,
+                chapter_best_scores={1: 0.90},  # 1/6 = 16.67% (< 50%) but healthy
+            ),
+            c_on_track_exam.id: CoursePracticeStats(
+                practice_total=2,
+                practice_completed=2,
+                total_chapters=2,
+                chapter_best_scores={1: 0.80, 2: 0.85},  # 100% (>= 75%)
+            ),
+        }
+    )
+
+    svc = ProgressService(
+        progress_repo=fake_progress_repo,
+        course_repo=fake_course_repo,
+        study_plan_repo=fake_plan_repo,
+        exam_repo=fake_exam_repo,
+        question_repo=q_repo,  # type: ignore[arg-type]
+    )
+
+    dashboard = await svc.get_dashboard(user_id=student_a.id)
+    by_id = {c.course_id: c for c in dashboard.courses}
+
+    assert by_id[c_not_started.id].mastery_status == "not_started"
+    assert by_id[c_overdue.id].mastery_status == "needs_attention"
+    assert by_id[c_urgent_exam.id].mastery_status == "needs_attention"
+    assert by_id[c_weak_ch.id].mastery_status == "needs_attention"
+    assert by_id[c_on_track_low.id].mastery_status == "on_track"
+    assert by_id[c_on_track_exam.id].mastery_status == "on_track"
+
+    assert dashboard.not_started_count == 1
+    assert dashboard.needs_attention_count == 3
+    assert dashboard.mastery_on_track_count == 2
+
+    app.dependency_overrides[get_user_repo] = lambda: fake_user_repo
+    app.dependency_overrides[get_progress_service] = lambda: svc
+    try:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as ac:
+            resp = await ac.get("/api/v1/progress/dashboard", headers=make_auth_header(student_a.id))
+            assert resp.status_code == 200
+            payload = resp.json()["data"]
+            assert payload["not_started_count"] == 1
+            assert payload["needs_attention_count"] == 3
+            assert payload["mastery_on_track_count"] == 2
+            statuses = {c["course_code"]: c["mastery_status"] for c in payload["courses"]}
+            assert statuses["NS0"] == "not_started"
+            assert statuses["OD1"] == "needs_attention"
+            assert statuses["UE1"] == "needs_attention"
+            assert statuses["WC1"] == "needs_attention"
+            assert statuses["OT1"] == "on_track"
+            assert statuses["OT2"] == "on_track"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_question_bank_dto_resolves_chapter_id_from_matching_questions() -> None:
+    """QuestionBankDTO and PracticeQuestionBankDTO resolve chapter_id from matching chapter_index questions."""
+    from types import SimpleNamespace
+
+    from app.schemas.question_banks import PracticeQuestionBankDTO, QuestionBankDTO
+
+    now = datetime.now(UTC)
+    bank_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    course_id = uuid.uuid4()
+    ch1_id = uuid.uuid4()
+    ch2_id = uuid.uuid4()
+
+    q_other = SimpleNamespace(
+        id=uuid.uuid4(),
+        question_bank_id=bank_id,
+        course_id=course_id,
+        chapter_id=ch2_id,
+        question_type="multiple_choice",
+        content="Q ch2",
+        options=["A", "B"],
+        correct_answer="A",
+        explanation=None,
+        difficulty="medium",
+        taxonomy_level="comprehension",
+        chapter_index=2,
+        chapter_name="Ch 2",
+        accepted_synonyms=[],
+        clo_ids=[],
+        usage_count=1,
+        citation_metadata=None,
+        created_at=now,
+        updated_at=now,
+    )
+    q_match = SimpleNamespace(
+        id=uuid.uuid4(),
+        question_bank_id=bank_id,
+        course_id=course_id,
+        chapter_id=ch1_id,
+        question_type="multiple_choice",
+        content="Q ch1",
+        options=["A", "B"],
+        correct_answer="A",
+        explanation=None,
+        difficulty="medium",
+        taxonomy_level="comprehension",
+        chapter_index=1,
+        chapter_name="Ch 1",
+        accepted_synonyms=[],
+        clo_ids=[],
+        usage_count=1,
+        citation_metadata=None,
+        created_at=now,
+        updated_at=now,
+    )
+
+    bank_single = SimpleNamespace(
+        id=bank_id,
+        user_id=user_id,
+        course_id=course_id,
+        document_id=None,
+        name="Ch 1 Bank",
+        description=None,
+        bank_type="chapter",
+        preset_type="chapter_review",
+        chapter_index=1,
+        chapter_name="Ch 1",
+        status="ACTIVE",
+        question_count=2,
+        source_type="ai",
+        questions=[q_other, q_match],
+        created_at=now,
+        updated_at=now,
+    )
+    dto_single = QuestionBankDTO.from_orm(bank_single)
+    practice_single = PracticeQuestionBankDTO.from_bank_dto(dto_single)
+    assert dto_single.chapter_id == ch1_id
+    assert practice_single.chapter_id == ch1_id
+
+    bank_multi = SimpleNamespace(
+        id=uuid.uuid4(),
+        user_id=user_id,
+        course_id=course_id,
+        document_id=None,
+        name="Midterm",
+        description=None,
+        bank_type="course",
+        preset_type="midterm",
+        chapter_index=None,
+        chapter_name=None,
+        status="ACTIVE",
+        question_count=2,
+        source_type="ai",
+        questions=[q_other, q_match],
+        created_at=now,
+        updated_at=now,
+    )
+    dto_multi = QuestionBankDTO.from_orm(bank_multi)
+    practice_multi = PracticeQuestionBankDTO.from_bank_dto(dto_multi)
+    assert dto_multi.chapter_id is None
+    assert practice_multi.chapter_id is None

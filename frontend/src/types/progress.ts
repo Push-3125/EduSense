@@ -1,3 +1,5 @@
+export type MasteryStatus = 'not_started' | 'needs_attention' | 'on_track';
+
 export interface CourseProgressResponseData {
   course_id: string;
   course_name: string;
@@ -7,6 +9,9 @@ export interface CourseProgressResponseData {
   progress_percent: number;
   risk_status: string;
   last_calculated_at: string;
+  mastered_chapters?: number;
+  total_chapters?: number;
+  mastery_status?: MasteryStatus;
 }
 
 export interface DashboardProgressResponseData {
@@ -17,6 +22,9 @@ export interface DashboardProgressResponseData {
   overdue_count: number;
   courses: CourseProgressResponseData[];
   upcoming_urgent_deadlines: number;
+  not_started_count?: number;
+  needs_attention_count?: number;
+  mastery_on_track_count?: number;
 }
 
 export interface DashboardProgressResponse {
