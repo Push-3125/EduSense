@@ -7,6 +7,7 @@ import Button from '../../../components/ui/Button.vue';
 import Card from '../../../components/ui/Card.vue';
 import { useUIStore } from '../../../stores/ui';
 import { useSyncWeaknessesToStudyPlan, useWeaknesses } from '../composables';
+import { formatChapterDisplayText } from '../../../utils/chapterTitle';
 
 const props = withDefaults(
   defineProps<{
@@ -93,7 +94,7 @@ const handleSyncStudyPlan = (courseId: string, courseName: string) => {
               v-if="courseItem.remediation_summary"
               class="text-xs text-text-secondary mt-0.5 leading-relaxed"
             >
-              {{ courseItem.remediation_summary }}
+              {{ formatChapterDisplayText(courseItem.remediation_summary) }}
             </p>
           </div>
 
@@ -139,7 +140,7 @@ const handleSyncStudyPlan = (courseId: string, courseName: string) => {
                 </Badge>
               </div>
               <p class="text-xs font-semibold text-text-primary mt-1 truncate">
-                {{ item.topic_name }}
+                {{ formatChapterDisplayText(item.topic_name) }}
               </p>
             </div>
             <RouterLink

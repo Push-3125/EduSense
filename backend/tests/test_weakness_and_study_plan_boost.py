@@ -136,3 +136,40 @@ async def test_study_plan_boost_targets_active_plan_puts_first_and_allows_readd_
     assert item["display_order"] == 0
     assert item["scheduled_start"] < existing_open_start
     assert item["scheduled_end"] > item["scheduled_start"]
+
+
+def test_format_chapter_topic_name_deduplicates_prefix_and_normalizes_all_caps() -> None:
+    """Strips repeated 'Chương X:' prefix and converts ALL-CAPS headings to Vietnamese sentence case."""
+    from app.services.weakness_service import format_chapter_topic_name
+
+    assert (
+        format_chapter_topic_name(
+            1,
+            "CHƯƠNG 1: KHÁI NIỆM, ĐỐI TƯỢNG, PHƯƠNG PHÁP NGHIÊN CỨU VÀ Ý NGHĨA HỌC TẬP MÔN TƯ TƯỞNG HỒ CHÍ MINH",
+        )
+        == "Chương 1: Khái niệm, đối tượng, phương pháp nghiên cứu và ý nghĩa học tập môn Tư tưởng Hồ Chí Minh"
+    )
+    assert (
+        format_chapter_topic_name(
+            2,
+            "CHƯƠNG 2: CƠ SỞ, QUÁ TRÌNH HÌNH THÀNH VÀ PHÁT TRIỂN TƯ TƯỞNG HỒ CHÍ MINH",
+        )
+        == "Chương 2: Cơ sở, quá trình hình thành và phát triển tư tưởng Hồ Chí Minh"
+    )
+    assert (
+        format_chapter_topic_name(
+            4,
+            "CHƯƠNG 4: TƯ TƯỞNG HỒ CHÍ MINH VỀ ĐẢNG CỘNG SẢN VIỆT NAM "
+            "VÀ NHÀ NƯỚC CỦA NHÂN DÂN, DO NHÂN DÂN, VÌ NHÂN DÂN",
+        )
+        == "Chương 4: Tư tưởng Hồ Chí Minh về Đảng Cộng sản Việt Nam "
+        "và Nhà nước của nhân dân, do nhân dân, vì nhân dân"
+    )
+    assert (
+        format_chapter_topic_name(1, "Chương 1: CHƯƠNG 1: KHÁI NIỆM VÀ ĐỐI TƯỢNG")
+        == "Chương 1: Khái niệm và đối tượng"
+    )
+    assert (
+        format_chapter_topic_name(2, "Độ phức tạp thuật toán & Cây AVL")
+        == "Chương 2: Độ phức tạp thuật toán & Cây AVL"
+    )

@@ -180,6 +180,7 @@ export interface PracticeQuestionBankDTO {
   preset_type?: string | null;
   status?: string;
   question_count?: number;
+  chapter_id?: string | null;
   chapter_index?: number | null;
   chapter_name?: string | null;
   is_fallback?: boolean;

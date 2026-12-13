@@ -1,3 +1,5 @@
+import { cleanChapterTitle } from '../../utils/chapterTitle.ts';
+
 export interface BreadcrumbSegment {
   label: string;
   to?: string;
@@ -23,7 +25,7 @@ export function buildLearnerBreadcrumbItems(
     const chId = options?.chapterId ?? chapterMatch[2];
     const chapterLabel =
       options?.chapterIndex != null && options?.chapterTitle
-        ? `Chương ${options.chapterIndex}: ${options.chapterTitle}`
+        ? `Chương ${options.chapterIndex}: ${cleanChapterTitle(options.chapterTitle)}`
         : `Chương ${chId}`;
     return [
       { label: 'Trang chủ', to: '/dashboard' },

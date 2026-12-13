@@ -152,6 +152,7 @@ class QuestionBankDTO(BaseModel):
     description: str | None = None
     bank_type: str = "document"
     preset_type: str | None = None
+    chapter_id: uuid.UUID | None = None
     chapter_index: int | None = None
     chapter_name: str | None = None
     status: str = "ACTIVE"
@@ -186,6 +187,14 @@ class QuestionBankDTO(BaseModel):
         resolved_status = raw_status if isinstance(raw_status, str) and raw_status else "ACTIVE"
         raw_source_type = getattr(bank, "source_type", None)
         resolved_source_type = raw_source_type if isinstance(raw_source_type, str) else None
+        raw_chapter_index = getattr(bank, "chapter_index", None)
+        resolved_chapter_id = getattr(bank, "chapter_id", None)
+        if resolved_chapter_id is None and raw_chapter_index is not None:
+            for q in resolved_questions:
+                q_ch_id = getattr(q, "chapter_id", None)
+                if q_ch_id is not None and getattr(q, "chapter_index", None) == raw_chapter_index:
+                    resolved_chapter_id = q_ch_id
+                    break
         return cls(
             id=bank.id,
             user_id=bank.user_id,
@@ -195,7 +204,8 @@ class QuestionBankDTO(BaseModel):
             description=bank.description,
             bank_type=getattr(bank, "bank_type", "document") or "document",
             preset_type=getattr(bank, "preset_type", None),
-            chapter_index=getattr(bank, "chapter_index", None),
+            chapter_id=resolved_chapter_id,
+            chapter_index=raw_chapter_index,
             chapter_name=getattr(bank, "chapter_name", None),
             status=resolved_status,
             question_count=resolved_count,
@@ -242,6 +252,7 @@ class PracticeQuestionBankDTO(BaseModel):
     description: str | None = None
     bank_type: str = "document"
     preset_type: str | None = None
+    chapter_id: uuid.UUID | None = None
     chapter_index: int | None = None
     chapter_name: str | None = None
     status: str = "ACTIVE"
@@ -265,6 +276,7 @@ class PracticeQuestionBankDTO(BaseModel):
             description=bank.description,
             bank_type=bank.bank_type,
             preset_type=bank.preset_type,
+            chapter_id=bank.chapter_id,
             chapter_index=bank.chapter_index,
             chapter_name=bank.chapter_name,
             status=bank.status,

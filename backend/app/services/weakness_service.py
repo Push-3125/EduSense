@@ -11,6 +11,7 @@ Implements:
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -27,6 +28,92 @@ logger = logging.getLogger(__name__)
 RECENCY_DECAY_FACTOR = 0.85
 FINAL_EXAM_WEIGHT_MULTIPLIER = 1.25
 OPEN_STUDY_ITEM_STATUSES = frozenset({"pending", "accepted", "in_progress"})
+
+_CHAPTER_PREFIX_RE = re.compile(
+    r"^(?:chương|chapter|ch\.?)\s*(?:\d+|[ivxlcdm]+)\s*[:.\-–—_]?\s*",
+    re.IGNORECASE,
+)
+_FILE_EXT_RE = re.compile(r"\.(?:pdf|docx?|pptx?)$", re.IGNORECASE)
+_PROPER_PHRASE_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<!\w)đảng cộng sản việt nam(?!\w)"), "Đảng Cộng sản Việt Nam"),
+    (re.compile(r"(?<!\w)cộng hòa xã hội chủ nghĩa việt nam(?!\w)"), "Cộng hòa xã hội chủ nghĩa Việt Nam"),
+    (re.compile(r"(?<!\w)môn tư tưởng hồ chí minh(?!\w)"), "môn Tư tưởng Hồ Chí Minh"),
+    (re.compile(r"(?<!\w)đảng cộng sản(?!\w)"), "Đảng Cộng sản"),
+    (re.compile(r"(?<!\w)hồ chí minh(?!\w)"), "Hồ Chí Minh"),
+    (re.compile(r"(?<!\w)việt nam(?!\w)"), "Việt Nam"),
+    (re.compile(r"(?<!\w)nhà nước(?!\w)"), "Nhà nước"),
+    (re.compile(r"(?<!\w)cách mạng tháng tám(?!\w)"), "Cách mạng Tháng Tám"),
+    (re.compile(r"(?<!\w)mác\s*[-–—]\s*lênin(?!\w)"), "Mác - Lênin"),
+    (re.compile(r"(?<!\w)mác(?!\w)"), "Mác"),
+    (re.compile(r"(?<!\w)lênin(?!\w)"), "Lênin"),
+    (re.compile(r"(?<!\w)ăngghen(?!\w)"), "Ăngghen"),
+    (re.compile(r"(?<!\w)đông dương(?!\w)"), "Đông Dương"),
+    (re.compile(r"(?<!\w)liên xô(?!\w)"), "Liên Xô"),
+    (re.compile(r"(?<!\w)trung quốc(?!\w)"), "Trung Quốc"),
+    (re.compile(r"(?<!\w)đông nam á(?!\w)"), "Đông Nam Á"),
+    (re.compile(r"(?<!\w)hà nội(?!\w)"), "Hà Nội"),
+    (re.compile(r"(?<!\w)sài gòn(?!\w)"), "Sài Gòn"),
+    (re.compile(r"(?<!\w)đà nẵng(?!\w)"), "Đà Nẵng"),
+    (re.compile(r"(?<!\w)tây âu(?!\w)"), "Tây Âu"),
+    (re.compile(r"(?<!\w)châu á(?!\w)"), "Châu Á"),
+    (re.compile(r"(?<!\w)châu âu(?!\w)"), "Châu Âu"),
+)
+_ACRONYM_TOKENS = (
+    "AI", "ML", "SQL", "NOSQL", "UML", "CPU", "RAM", "HTTP", "HTTPS", "API",
+    "REST", "JSON", "JWT", "CLO", "OOP", "HTML", "CSS", "OSI", "TCP", "UDP",
+    "IP", "DNS", "DBMS", "SDLC", "CMMI", "ISO", "QA", "QC", "IT", "CNTT",
+    "XHCN", "CNXH", "PDF", "DOCX", "RAG", "LLM",
+)
+_ACRONYM_RE = re.compile(
+    r"(?<!\w)(" + "|".join(_ACRONYM_TOKENS) + r")(?!\w)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_all_caps_title(text: str) -> str:
+    """Convert ALL-CAPS chapter titles to Vietnamese sentence case while preserving proper names & acronyms."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    letters = [ch for ch in cleaned if ch.isalpha()]
+    if len(letters) < 6 or not all(ch.isupper() for ch in letters):
+        return cleaned
+
+    lowered = cleaned.lower()
+    # Capitalize the first alphabetic character
+    chars = list(lowered)
+    for i, ch in enumerate(chars):
+        if ch.isalpha():
+            chars[i] = ch.upper()
+            break
+    result = "".join(chars)
+
+    for pattern, replacement in _PROPER_PHRASE_REPLACEMENTS:
+        result = pattern.sub(replacement, result)
+
+    result = _ACRONYM_RE.sub(lambda m: "NoSQL" if m.group(1).lower() == "nosql" else m.group(1).upper(), result)
+
+    # Ensure the very first alphabetic character stays uppercase even if a phrase matched at index 0
+    chars = list(result)
+    for i, ch in enumerate(chars):
+        if ch.isalpha():
+            chars[i] = ch.upper()
+            break
+    return "".join(chars)
+
+
+def format_chapter_topic_name(chapter_index: int | None, raw_title: str | None) -> str:
+    """Format a chapter topic_name without duplicate 'Chương X:' prefixes and without shouting ALL-CAPS."""
+    body = _FILE_EXT_RE.sub("", (raw_title or "").strip()).strip()
+    while True:
+        stripped = _CHAPTER_PREFIX_RE.sub("", body).strip()
+        if not stripped or stripped == body:
+            break
+        body = stripped
+    body = _normalize_all_caps_title(body)
+    if chapter_index is not None and chapter_index > 0:
+        return f"Chương {chapter_index}: {body}" if body else f"Chương {chapter_index}"
+    return body or "Chương học"
 
 
 class WeaknessCourseNotFoundError(Exception):
@@ -218,8 +305,10 @@ class WeaknessService:
                 bucket["ratios"].append(ratio)
                 if chapter_id not in fallback_chapter_names and row.get("chapter_name"):
                     ch_idx = row.get("chapter_index")
-                    prefix = f"Chương {ch_idx}: " if ch_idx else ""
-                    fallback_chapter_names[chapter_id] = f"{prefix}{row['chapter_name']}"
+                    fallback_chapter_names[chapter_id] = format_chapter_topic_name(
+                        int(ch_idx) if ch_idx is not None else None,
+                        str(row["chapter_name"]),
+                    )
 
             # 2) CLO scopes
             for raw_clo in row.get("clo_ids") or []:
@@ -253,7 +342,7 @@ class WeaknessService:
             if chapter_id is not None:
                 ch = chapter_map.get(chapter_id)
                 if ch is not None:
-                    topic_name = f"Chương {ch.chapter_index}: {ch.title}"
+                    topic_name = format_chapter_topic_name(ch.chapter_index, ch.title)
                 else:
                     topic_name = fallback_chapter_names.get(chapter_id, "Chương học")
             else:

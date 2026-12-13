@@ -27,6 +27,7 @@ import ChapterQuizConfigModal, {
   type ChapterQuizConfigSubmitPayload,
 } from './ChapterQuizConfigModal.vue';
 import { getChapterExerciseButtonState } from './chapterQuizHelpers';
+import { cleanChapterTitle } from '../../utils/chapterTitle';
 import {
   useAcknowledgeFinalExamPrompt,
   useChapterCLOs,
@@ -464,7 +465,7 @@ const pageRangeLabel = computed(() => {
       </div>
 
       <h1 class="text-xl sm:text-2xl font-bold text-text-primary leading-snug">
-        {{ chapter.title }}
+        {{ cleanChapterTitle(chapter.title) }}
       </h1>
 
       <p

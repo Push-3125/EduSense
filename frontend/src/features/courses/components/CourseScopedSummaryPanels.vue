@@ -24,6 +24,7 @@ import {
   useSummarizeChapter,
 } from '../composables';
 import InlineSummaryEditor from './InlineSummaryEditor.vue';
+import { cleanChapterTitle as cleanTitle } from '../../../utils/chapterTitle';
 
 export interface ScopedChapterOption {
   linkId: string;
@@ -41,14 +42,6 @@ const props = defineProps<{
 }>();
 
 const uiStore = useUIStore();
-
-const cleanTitle = (title: string): string =>
-  title
-    .replace(/\.(pdf|docx?|pptx?)$/i, '')
-    .replace(/^[A-Z]{2,6}\d{2,4}[_\-\s]+/i, '')
-    .replace(/^(chương|chapter|ch\.?)\s*\d+\s*[:.\-–—_]?\s*/i, '')
-    .replace(/_/g, ' ')
-    .trim() || title;
 
 const isChapterReady = (ch: ScopedChapterOption): boolean =>
   Boolean(ch.has_summary || ch.status === 'completed' || ch.status === 'ready');
