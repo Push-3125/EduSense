@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.ai_types import NON_DAILY_BUDGET_FEATURES
 from app.core.database import get_db
 from app.models.ai_usage import AIUsageLog
 
@@ -305,6 +306,7 @@ class AIUsageRepository:
         today_stmt = select(func.coalesce(func.sum(AIUsageLog.total_tokens), 0)).where(
             AIUsageLog.user_id == user_id,
             AIUsageLog.created_at >= today_start,
+            func.lower(AIUsageLog.feature).notin_(NON_DAILY_BUDGET_FEATURES),
         )
         today_tokens = int((await self.session.execute(today_stmt)).scalar() or 0)
 
