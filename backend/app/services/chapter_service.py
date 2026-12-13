@@ -68,6 +68,105 @@ _HEADING_FALLBACK_RE = re.compile(
     r"^(?:chương|chapter|phần|part|module|unit)\s+(?:\d+|[ivxlcdm]+)\b[:.\-\s]*(.*)$",
     re.IGNORECASE | re.MULTILINE,
 )
+_HEADING_NUMBER_RE = re.compile(
+    r"^(?:chương|chapter|phần|part|module|unit)\s+(?P<num>\d+|[ivxlcdm]+)\b(?P<sep>[:.\-–—\s]*)(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+_TOC_DOT_LEADER_RE = re.compile(r"(?:\.{2,}|…+)\s*\d+\s*$")
+_TOC_PAGE_HEADING_RE = re.compile(r"^(?:mục\s+lục|table\s+of\s+contents)\b", re.IGNORECASE)
+_SUBSECTION_START_RE = re.compile(
+    r"^(?:(?:\d+(?:\.\d+)*|[ivxlcdm]+|[a-z])[\.\)]\s+|[-•*▪–—]\s+|"
+    r"(?:chương|chapter|phần|part|module|unit|bài|mục|mục\s+tiêu|nội\s+dung)\b)",
+    re.IGNORECASE,
+)
+_NARRATIVE_AFTER_CHAPTER_RE = re.compile(
+    r"^(?:đã|sẽ|này|trên|dưới|trước|sau|là|gồm|có|cũng|trình\s+bày|giới\s+thiệu|đề\s+cập|nêu|"
+    r"phân\s+tích|tập\s+trung|has|will|is|was|are|discusses|presents|covers)\b",
+    re.IGNORECASE,
+)
+_ROMAN_VALUES: dict[str, int] = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+_MAX_HEADING_TITLE_LEN = 200
+_FIRST_CHAPTER_HEADING_SCAN_WINDOW = 15
+
+
+def _parse_heading_chapter_number(raw_num: str) -> int | None:
+    """Parse an Arabic or Roman chapter numeral into a positive integer."""
+    token = (raw_num or "").strip().lower()
+    if not token:
+        return None
+    if token.isdigit():
+        val = int(token)
+        return val if val > 0 else None
+    total = 0
+    prev = 0
+    for ch in reversed(token):
+        cur = _ROMAN_VALUES.get(ch)
+        if cur is None:
+            return None
+        if cur < prev:
+            total -= cur
+        else:
+            total += cur
+            prev = cur
+    return total if total > 0 else None
+
+
+def _is_all_caps_heading(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    return bool(letters) and all(ch.isupper() for ch in letters)
+
+
+def _extract_matching_chapter_heading(chunk_text: str, expected_num: int) -> str | None:
+    """Return a short leading chapter-heading line matching expected_num, joining wrapped title lines (<200 chars)."""
+    lines = (chunk_text or "").splitlines()
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.strip()
+        if not line or len(line) >= _MAX_HEADING_TITLE_LEN:
+            continue
+        if _TOC_DOT_LEADER_RE.search(line):
+            continue
+        if not _HEADING_FALLBACK_RE.match(line):
+            continue
+        match = _HEADING_NUMBER_RE.match(line)
+        if not match:
+            continue
+        parsed_num = _parse_heading_chapter_number(match.group("num"))
+        if parsed_num != expected_num:
+            continue
+        sep = match.group("sep") or ""
+        rest = (match.group("rest") or "").strip()
+        has_explicit_sep = any(ch in sep for ch in (":", ".", "-", "–", "—"))
+        if not has_explicit_sep and rest and _NARRATIVE_AFTER_CHAPTER_RE.match(rest):
+            continue
+
+        parts = [line]
+        base_is_caps = _is_all_caps_heading(line)
+        need_title_body = not rest
+        for next_raw in lines[idx + 1 : idx + 4]:
+            nxt = next_raw.strip()
+            if not nxt or _TOC_DOT_LEADER_RE.search(nxt) or _SUBSECTION_START_RE.match(nxt):
+                break
+            if ":" in nxt:
+                break
+            cur_joined = " ".join(parts)
+            continues_wrapped = (
+                need_title_body
+                or cur_joined.endswith((",", "-", "–", "—", ":"))
+                or (base_is_caps and _is_all_caps_heading(nxt))
+            )
+            if not continues_wrapped:
+                break
+            candidate = f"{cur_joined} {nxt}"
+            if len(candidate) >= _MAX_HEADING_TITLE_LEN:
+                break
+            if nxt.endswith(".") and not need_title_body and not _is_all_caps_heading(nxt):
+                break
+            parts.append(nxt)
+            need_title_body = False
+            if _is_all_caps_heading(nxt):
+                base_is_caps = True
+        return " ".join(parts)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -889,7 +988,11 @@ class ChapterService:
                 status="success",
             )
             if extracted.chapters:
-                return extracted.chapters
+                return self._align_toc_titles_from_chunks(
+                    entries=extracted.chapters,
+                    chunks=chunks,
+                    document_id=document.id,
+                )
         except (GeminiAdapterError, Exception) as exc:
             logger.warning(
                 "AI TOC extraction failed for textbook %s, using fallback splitter: %s",
@@ -905,6 +1008,64 @@ class ChapterService:
             )
 
         return self._fallback_split_textbook(chunks, document.title)
+
+    @staticmethod
+    def _align_toc_titles_from_chunks(
+        *,
+        entries: list[TextbookTOCEntry],
+        chunks: list[DocumentChunk],
+        document_id: uuid.UUID,
+    ) -> list[TextbookTOCEntry]:
+        """Post-process LLM TOC titles using exact matching chapter headings from boundary chunks.
+
+        Never alters start_chunk_index, end_chunk_index, start_page, or end_page.
+        """
+        chunk_by_index = {c.chunk_index: c for c in chunks}
+        ordered = sorted(
+            enumerate(entries),
+            key=lambda item: (item[1].start_chunk_index, item[1].end_chunk_index),
+        )
+        updated: list[TextbookTOCEntry] = list(entries)
+
+        for pos, (orig_idx, entry) in enumerate(ordered):
+            expected_num = pos + 1
+            candidate_indices = [entry.start_chunk_index]
+            if pos == 0:
+                scan_end = min(
+                    entry.end_chunk_index,
+                    entry.start_chunk_index + _FIRST_CHAPTER_HEADING_SCAN_WINDOW,
+                )
+                candidate_indices.extend(range(entry.start_chunk_index + 1, scan_end + 1))
+
+            matched_title: str | None = None
+            matched_chunk_idx: int | None = None
+            for idx in candidate_indices:
+                ch_obj = chunk_by_index.get(idx)
+                if ch_obj is None:
+                    continue
+                content = getattr(ch_obj, "content", "") or ""
+                if idx != entry.start_chunk_index:
+                    first_nonempty = next((ln.strip() for ln in content.splitlines() if ln.strip()), "")
+                    if _TOC_PAGE_HEADING_RE.match(first_nonempty):
+                        continue
+                found = _extract_matching_chapter_heading(content, expected_num)
+                if found is not None:
+                    matched_title = found
+                    matched_chunk_idx = idx
+                    break
+
+            if matched_title is not None and matched_title != entry.title.strip():
+                logger.info(
+                    "Replaced TOC chapter title for doc %s (chapter %d, chunk %s): '%s' -> '%s'",
+                    document_id,
+                    expected_num,
+                    matched_chunk_idx,
+                    entry.title,
+                    matched_title,
+                )
+                updated[orig_idx] = entry.model_copy(update={"title": matched_title})
+
+        return updated
 
     @staticmethod
     def _normalize_toc_entries(
