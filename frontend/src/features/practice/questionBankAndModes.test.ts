@@ -234,10 +234,15 @@ describe('Task 6.1 Frontend: 2-Mode 4-Step Question Generation, Fallback & 3-Tab
         qbPageSource.includes('lg:col-span-4') &&
         qbPageSource.includes('Tạo đề từ câu đã chọn') &&
         qbPageSource.includes('Xóa khỏi ngân hàng của tôi') &&
-        qbPageSource.includes('Sinh thêm câu hỏi bằng AI') &&
+        !qbPageSource.includes('Sinh thêm câu hỏi bằng AI') &&
+        !qbPageSource.includes('Tìm nội dung câu hỏi...') &&
         qbPageSource.includes('XEM TRƯỚC CÂU ĐANG CHỌN') &&
         qbPageSource.includes('Ẩn đáp án') &&
-        qbPageSource.includes('Chọn tất cả trang này'),
+        qbPageSource.includes('Chọn tất cả trang này') &&
+        qbPageSource.includes('lg:overflow-hidden') &&
+        qbPageSource.includes('lg:overflow-y-auto') &&
+        !qbPageSource.includes('Câu trước') &&
+        !qbPageSource.includes('Câu tiếp'),
       'QuestionBankPage.vue must implement updated 2-column Master-Detail layout matching specification'
     );
   });

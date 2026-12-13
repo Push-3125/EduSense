@@ -10,8 +10,6 @@ import {
   Sparkles,
   FileCheck2,
   Trash2,
-  Check,
-  ChevronDown,
   Info,
   AlertTriangle,
   ShieldCheck,
@@ -89,7 +87,6 @@ const selectedChapter = ref<{
 watch(urlCourseId, (val) => {
   if (val) {
     selectedCourseId.value = val;
-    selectedDocIds.value = [];
   }
 });
 
@@ -99,8 +96,6 @@ watch([urlChapterId, urlChapterIndex, urlChapterTitle], ([chId, chIdx, chTitle])
   }
 });
 
-const selectedDocIds = ref<string[]>([]);
-const isDocDropdownOpen = ref(false);
 const isMobileSidebarOpen = ref(false);
 
 const input = ref('');
@@ -110,7 +105,19 @@ const degradationNotice = ref<DegradationNoticeState | null>(null);
 const activeCitationKey = ref<string | null>(null);
 
 const messagesContainerRef = ref<HTMLElement | null>(null);
-const docDropdownRef = ref<HTMLElement | null>(null);
+const textareaRef = ref<HTMLTextAreaElement | null>(null);
+const MAX_TEXTAREA_HEIGHT = 180;
+
+const resizeTextarea = () => {
+  const el = textareaRef.value;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
+};
+
+watch(input, () => {
+  void nextTick(resizeTextarea);
+});
 
 const { data: coursesData } = useCourses();
 const courses = computed(() => coursesData.value?.items || []);
@@ -136,14 +143,19 @@ const {
   refetch: refetchDetail,
 } = useConversationDetail(activeConvId);
 
-const readyDocsCourseId = computed(() =>
-  selectedCourseId.value !== 'all' ? selectedCourseId.value : undefined,
-);
+const activeDisplayCourseId = computed(() => {
+  if (activeConvId.value && convDetailData.value?.conversation?.id === activeConvId.value) {
+    return convDetailData.value.conversation.course_id ?? null;
+  }
+  return selectedCourseId.value !== 'all' ? selectedCourseId.value : null;
+});
+
+const readyDocsCourseId = computed(() => activeDisplayCourseId.value || undefined);
 const { data: readyDocsData } = useReadyDocuments(readyDocsCourseId);
 const readyDocuments = computed(() => {
   const embedded = (readyDocsData.value?.items || []).filter((d) => d.status === 'embedded');
   let filtered = embedded;
-  if (selectedCourseId.value === 'all') {
+  if (!activeDisplayCourseId.value) {
     const activeCourseIds = new Set(courses.value.map((c) => c.id));
     if (activeCourseIds.size > 0) {
       filtered = embedded.filter((d) => Boolean(d.course_id) && activeCourseIds.has(d.course_id as string));
@@ -158,38 +170,9 @@ const readyDocuments = computed(() => {
   );
 });
 
-const stripPreviewMarkdown = (text?: string | null): string => {
-  if (!text) return 'Chưa có tin nhắn';
-  return text
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
-    .replace(/[*#_~>]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim() || 'Chưa có tin nhắn';
-};
-
-const detailCourseId = computed(() => convDetailData.value?.conversation?.course_id ?? null);
-
-watch(
-  () => convDetailData.value?.conversation,
-  (conv) => {
-    if (!conv || conv.id !== activeConvId.value) return;
-    const nextCourseId = conv.course_id || 'all';
-    if (selectedCourseId.value !== nextCourseId) {
-      selectedCourseId.value = nextCourseId;
-      selectedDocIds.value = [];
-      selectedChapter.value = null;
-    }
-  },
-  { immediate: true },
-);
-
 watch([urlConvId, urlCourseId], ([convId, cId]) => {
   if (!convId && !cId) {
     selectedCourseId.value = 'all';
-    selectedDocIds.value = [];
     selectedChapter.value = null;
   }
 });
@@ -202,13 +185,16 @@ watch(activeConvId, () => {
   }
 });
 
-const effectiveCourseId = computed(
-  () => detailCourseId.value || (selectedCourseId.value !== 'all' ? selectedCourseId.value : null),
-);
+const effectiveCourseId = computed(() => activeDisplayCourseId.value);
 
 const selectedCourse = computed(() => {
   if (selectedCourseId.value === 'all') return null;
   return courses.value.find((c) => c.id === selectedCourseId.value) || null;
+});
+
+const displayCourse = computed(() => {
+  if (!activeDisplayCourseId.value) return null;
+  return courses.value.find((c) => c.id === activeDisplayCourseId.value) || null;
 });
 
 const selectedCourseSummaryId = computed(() => selectedCourse.value?.id);
@@ -272,26 +258,17 @@ watch([messages, isSending, pendingUserMessage, degradationNotice], () => {
   void scrollToBottom();
 });
 
-const handleClickOutside = (e: MouseEvent) => {
-  if (docDropdownRef.value && !docDropdownRef.value.contains(e.target as Node)) {
-    isDocDropdownOpen.value = false;
-  }
-};
-
 const handleKeyDown = (e: KeyboardEvent) => {
   if (e.key === 'Escape') {
-    isDocDropdownOpen.value = false;
     activeCitationKey.value = null;
   }
 };
 
 onMounted(() => {
-  document.addEventListener('mousedown', handleClickOutside);
   document.addEventListener('keydown', handleKeyDown);
 });
 
 onUnmounted(() => {
-  document.removeEventListener('mousedown', handleClickOutside);
   document.removeEventListener('keydown', handleKeyDown);
 });
 
@@ -305,7 +282,6 @@ const handleCreateNewConversation = () => {
 };
 
 const handleCourseScopeChange = () => {
-  selectedDocIds.value = [];
   selectedChapter.value = null;
   degradationNotice.value = null;
   activeCitationKey.value = null;
@@ -318,6 +294,12 @@ const handleCourseScopeChange = () => {
   }
 };
 
+const handleSelectConversation = (convId: string) => {
+  selectedChapter.value = null;
+  isMobileSidebarOpen.value = false;
+  void router.push(`/chat/${convId}`);
+};
+
 const handleDeleteConversation = async (convId: string) => {
   try {
     await deleteConvMutation.mutateAsync(convId);
@@ -327,7 +309,7 @@ const handleDeleteConversation = async (convId: string) => {
       variant: 'success',
     });
     if (activeConvId.value === convId) {
-      void router.push('/chat');
+      void router.push(buildChatScopePath(selectedCourseId.value));
     }
   } catch (err) {
     uiStore.addToast({
@@ -336,12 +318,6 @@ const handleDeleteConversation = async (convId: string) => {
       variant: 'error',
     });
   }
-};
-
-const toggleSelectDoc = (docId: string) => {
-  selectedDocIds.value = selectedDocIds.value.includes(docId)
-    ? selectedDocIds.value.filter((id) => id !== docId)
-    : [...selectedDocIds.value, docId];
 };
 
 const handleSend = async (questionText: string) => {
@@ -380,7 +356,6 @@ const handleSend = async (questionText: string) => {
       conversationId: targetConvId,
       payload: {
         content: text,
-        document_ids: selectedDocIds.value.length > 0 ? selectedDocIds.value : undefined,
         chapter_id: selectedChapter.value?.id || undefined,
       },
     });
@@ -424,7 +399,7 @@ const handleSend = async (questionText: string) => {
 };
 
 const handleInputKeydown = (e: KeyboardEvent) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     void handleSend(input.value);
   }
@@ -447,50 +422,33 @@ const getMessageGateBanner = (m: MessageData) =>
 </script>
 
 <template>
-  <div class="space-y-4 lg:space-y-6">
+  <div class="space-y-4">
     <!-- Bento Header -->
-    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-surface p-5 sm:p-6 rounded-3xl border border-border shadow-[var(--elevation-card)]">
-      <div class="flex items-center gap-4">
+    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-surface px-5 py-4 rounded-3xl border border-border shadow-[var(--elevation-card)]">
+      <div class="flex items-center gap-4 min-w-0">
         <img
           :src="EDUSENSE_3D_ASSETS.rag"
           alt="Trợ lý AI RAG"
-          class="hidden sm:block w-16 h-16 rounded-2xl object-cover border border-primary-border shadow-2xs shrink-0"
+          class="hidden sm:block w-14 h-14 rounded-2xl object-cover border border-primary-border shadow-2xs shrink-0"
         />
-        <div>
-          <div class="flex items-center gap-2 mb-1 flex-wrap">
-            <Badge variant="lavender">Trợ lý Hỏi đáp Giáo trình RAG</Badge>
-            <span
-              v-if="headerProviderBadge"
-              :class="`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-tight ${headerProviderBadge.className}`"
-            >
-              {{ headerProviderBadge.label }}
-            </span>
-            <span v-else class="text-xs font-medium text-text-muted">
-              {{ selectedCourse ? 'Ngữ cảnh học phần' : 'Hỏi đáp đa môn' }}
-            </span>
-          </div>
-          <h1 class="text-xl sm:text-2xl font-extrabold text-text-primary tracking-tight">
+        <div class="min-w-0">
+          <h1 class="text-xl sm:text-2xl font-extrabold text-text-primary tracking-tight leading-tight">
             Hỏi đáp Giáo trình Thông minh
           </h1>
-          <p class="text-xs text-text-secondary mt-1">
+          <p class="text-xs sm:text-[13px] text-text-secondary mt-1">
             Đặt câu hỏi trực tiếp trên tài liệu học phần. Trợ lý AI sẽ tổng hợp và kèm nguồn trích dẫn đối chiếu.
           </p>
         </div>
       </div>
 
-      <div class="flex items-center gap-2">
-        <select
-          v-model="selectedCourseId"
-          :disabled="isSending"
-          aria-label="Chọn phạm vi môn học"
-          class="w-full sm:w-auto min-h-[44px] sm:min-h-[38px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline text-xs font-bold text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60 disabled:cursor-not-allowed"
-          @change="handleCourseScopeChange"
+      <div class="flex items-center gap-2 flex-wrap sm:justify-end shrink-0">
+        <Badge variant="lavender" class="px-3 py-1 text-xs">Trợ lý Hỏi đáp Giáo trình RAG</Badge>
+        <span
+          v-if="headerProviderBadge"
+          :class="`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold tracking-tight ${headerProviderBadge.className}`"
         >
-          <option value="all">Tất cả môn học</option>
-          <option v-for="c in courses" :key="c.id" :value="c.id">
-            {{ c.course_code ? `${c.course_code} — ` : '' }}{{ c.name }}
-          </option>
-        </select>
+          {{ headerProviderBadge.label }}
+        </span>
       </div>
     </div>
 
@@ -521,7 +479,7 @@ const getMessageGateBanner = (m: MessageData) =>
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
       <!-- Left Sidebar -->
       <div :class="`${isMobileSidebarOpen ? 'block' : 'hidden'} lg:block lg:col-span-3`">
-        <Card class="p-4 flex flex-col gap-3 rounded-3xl bg-surface border-border lg:h-[calc(100vh-225px)] lg:min-h-[500px] lg:max-h-[680px]">
+        <Card class="p-4 flex flex-col gap-3 rounded-3xl bg-surface border-border lg:h-[calc(100vh-215px)] lg:min-h-[500px] lg:max-h-[700px]">
           <div class="flex items-center justify-between gap-2 shrink-0">
             <span class="text-[11px] font-mono font-bold uppercase tracking-wider text-text-secondary whitespace-nowrap">
               Phiên hội thoại
@@ -558,52 +516,44 @@ const getMessageGateBanner = (m: MessageData) =>
 
           <div
             v-else-if="conversations.length > 0"
-            class="flex-1 min-h-0 space-y-2 overflow-y-auto pr-1"
+            class="flex-1 min-h-0 space-y-1 overflow-y-auto pr-1"
           >
             <div
               v-for="conv in conversations"
               :key="conv.id"
-              :class="`group p-2.5 sm:p-3 rounded-2xl border flex items-center justify-between gap-2 transition-all ${
+              :class="`group px-2.5 py-2 rounded-xl border flex items-center justify-between gap-2 transition-all ${
                 conv.id === activeConvId
                   ? 'bg-primary-container border-primary-border shadow-2xs'
-                  : 'bg-surface-container-low hover:bg-primary-container/40 border-border'
+                  : 'border-transparent hover:bg-surface-container-low'
               }`"
             >
               <button
                 type="button"
-                class="flex items-start gap-2.5 min-w-0 flex-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-xl p-0.5"
-                @click="() => { router.push(`/chat/${conv.id}`); isMobileSidebarOpen = false; }"
+                :title="conv.title || 'Hội thoại không tên'"
+                class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-lg py-0.5"
+                @click="handleSelectConversation(conv.id)"
               >
                 <MessageSquare
-                  :class="`w-4 h-4 shrink-0 mt-0.5 ${
+                  :class="`w-3.5 h-3.5 shrink-0 ${
                     conv.id === activeConvId ? 'text-primary-text' : 'text-text-secondary'
                   }`"
                   :stroke-width="2.2"
                   aria-hidden="true"
                 />
-                <div class="min-w-0 flex-1">
-                  <p
-                    :class="`text-xs font-bold truncate ${
-                      conv.id === activeConvId ? 'text-on-primary-container' : 'text-text-primary'
-                    }`"
-                  >
-                    {{ conv.title || 'Hội thoại không tên' }}
-                  </p>
-                  <p
-                    :class="`text-[11px] truncate mt-0.5 ${
-                      conv.id === activeConvId ? 'text-on-primary-container/80' : 'text-text-muted'
-                    }`"
-                  >
-                    {{ stripPreviewMarkdown(conv.last_message_preview) }}
-                  </p>
-                </div>
+                <span
+                  :class="`text-xs font-semibold truncate block min-w-0 flex-1 ${
+                    conv.id === activeConvId ? 'text-on-primary-container' : 'text-text-primary'
+                  }`"
+                >
+                  {{ conv.title || 'Hội thoại không tên' }}
+                </span>
               </button>
 
               <button
                 type="button"
                 :aria-label="`Xóa hội thoại ${conv.title || 'không tên'}`"
                 title="Xóa hội thoại"
-                class="relative opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100 focus-visible:opacity-100 min-w-[36px] min-h-[36px] max-lg:min-w-[44px] max-lg:min-h-[44px] flex items-center justify-center text-text-muted hover:text-error focus-visible:text-error rounded-lg transition-opacity cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary shrink-0"
+                class="relative opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100 focus-visible:opacity-100 min-w-[32px] min-h-[32px] max-lg:min-w-[44px] max-lg:min-h-[44px] flex items-center justify-center text-text-muted hover:text-error focus-visible:text-error rounded-lg transition-opacity cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary shrink-0"
                 @click.stop="handleDeleteConversation(conv.id)"
               >
                 <Trash2 class="w-3.5 h-3.5" aria-hidden="true" />
@@ -623,82 +573,39 @@ const getMessageGateBanner = (m: MessageData) =>
       <!-- Right Chat Canvas -->
       <Card
         no-padding
-        class="lg:col-span-9 flex flex-col h-[calc(100vh-210px)] min-h-[480px] lg:h-[calc(100vh-225px)] lg:min-h-[500px] lg:max-h-[680px] overflow-hidden rounded-3xl bg-surface border-border"
+        class="lg:col-span-9 flex flex-col h-[calc(100vh-225px)] min-h-[480px] lg:h-[calc(100vh-215px)] lg:min-h-[500px] lg:max-h-[700px] overflow-hidden rounded-3xl bg-surface border-border"
       >
         <!-- Top Bar -->
-        <div class="p-3.5 sm:p-4 bg-surface border-b border-border flex items-center justify-between gap-3 relative">
+        <div class="px-5 py-3 bg-surface border-b border-border flex flex-wrap items-center justify-between gap-2.5">
           <div class="flex items-center gap-2 flex-wrap min-w-0">
             <span class="text-xs font-bold text-text-primary flex items-center gap-1.5 shrink-0">
               <FileCheck2 class="w-4 h-4 text-primary-text" aria-hidden="true" />
-              Tài liệu đối chiếu:
+              Môn học đối chiếu:
             </span>
 
-            <span v-if="selectedDocIds.length === 0" class="text-xs text-text-muted italic">
-              Tất cả tài liệu môn học
+            <span v-if="displayCourse" class="text-xs font-semibold text-primary-text truncate max-w-[220px] sm:max-w-[300px]">
+              {{ displayCourse.name }}
             </span>
-            <div v-else class="flex items-center gap-1 flex-wrap">
-              <Badge variant="lavender">{{ selectedDocIds.length }} tài liệu đã chọn</Badge>
-            </div>
+            <span v-else class="text-xs text-text-muted italic">
+              Tất cả môn học
+            </span>
+            <span class="text-xs text-text-muted tabular-nums">
+              ({{ readyDocuments.length }} tài liệu sẵn sàng)
+            </span>
           </div>
 
-          <div ref="docDropdownRef" class="relative">
-            <Button
-              variant="outline"
-              size="sm"
-              :disabled="readyDocuments.length === 0"
-              :aria-expanded="isDocDropdownOpen"
-              class="max-sm:min-h-[44px]"
-              @click="isDocDropdownOpen = !isDocDropdownOpen"
-            >
-              {{
-                readyDocuments.length > 0
-                  ? `Chọn tài liệu (${readyDocuments.length})`
-                  : 'Chưa có tài liệu'
-              }}
-              <template #rightIcon>
-                <ChevronDown class="w-3.5 h-3.5" />
-              </template>
-            </Button>
-
-            <div
-              v-if="isDocDropdownOpen"
-              class="absolute right-0 top-full mt-1.5 w-72 max-w-[calc(100vw-2rem)] bg-surface-elevated rounded-2xl shadow-[var(--elevation-popover)] border border-border p-2 z-50 space-y-1 max-h-64 overflow-y-auto"
-            >
-              <div class="flex items-center justify-between px-2 py-1 text-[11px] font-bold text-text-secondary border-b border-border">
-                <span>Tài liệu sẵn sàng ({{ readyDocuments.length }})</span>
-                <button
-                  v-if="selectedDocIds.length > 0"
-                  type="button"
-                  class="text-primary-text hover:underline cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded px-1"
-                  @click="selectedDocIds = []"
-                >
-                  Bỏ chọn hết
-                </button>
-              </div>
-
-              <template v-if="readyDocuments.length > 0">
-                <button
-                  v-for="doc in readyDocuments"
-                  :key="doc.id"
-                  type="button"
-                  :class="`w-full min-h-[40px] max-lg:min-h-[44px] flex items-center justify-between p-2 rounded-lg text-xs text-left cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary ${
-                    selectedDocIds.includes(doc.id)
-                      ? 'bg-primary-container text-on-primary-container font-bold'
-                      : 'hover:bg-surface-container-low text-text-primary'
-                  }`"
-                  @click="toggleSelectDoc(doc.id)"
-                >
-                  <span class="truncate pr-2">{{ doc.title }}</span>
-                  <Check
-                    v-if="selectedDocIds.includes(doc.id)"
-                    class="w-3.5 h-3.5 shrink-0 text-primary-text"
-                    aria-hidden="true"
-                  />
-                </button>
-              </template>
-              <p v-else class="p-3 text-xs text-text-muted text-center">Chưa có tài liệu</p>
-            </div>
-          </div>
+          <select
+            v-model="selectedCourseId"
+            :disabled="isSending"
+            aria-label="Chọn phạm vi môn học"
+            class="w-full sm:w-64 h-9 px-3 py-1.5 rounded-xl bg-surface-container-low border border-outline text-xs font-bold text-text-primary truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-60 disabled:cursor-not-allowed"
+            @change="handleCourseScopeChange"
+          >
+            <option value="all">Tất cả môn học</option>
+            <option v-for="c in courses" :key="c.id" :value="c.id">
+              {{ c.course_code ? `${c.course_code} — ` : '' }}{{ c.name }}
+            </option>
+          </select>
         </div>
 
         <!-- Messages scroll area -->
@@ -935,7 +842,7 @@ const getMessageGateBanner = (m: MessageData) =>
 
         <!-- Chat input form -->
         <form
-          class="p-3.5 sm:p-4 bg-surface border-t border-border flex flex-col gap-2"
+          class="px-4 py-2.5 bg-surface border-t border-border flex flex-col gap-2"
           @submit.prevent="handleSend(input)"
         >
           <div v-if="selectedChapter" class="flex items-center justify-start">
@@ -950,7 +857,7 @@ const getMessageGateBanner = (m: MessageData) =>
               <Sparkles class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span class="truncate max-w-[280px] sm:max-w-[420px]">
                 {{ selectedChapter.index ? `Chương ${selectedChapter.index}` : selectedChapter.title || 'Chương đang chọn' }}
-                {{ selectedCourse ? ` · ${selectedCourse.name}` : '' }}
+                {{ displayCourse ? ` · ${displayCourse.name}` : '' }}
               </span>
               <button
                 type="button"
@@ -963,25 +870,28 @@ const getMessageGateBanner = (m: MessageData) =>
             </span>
           </div>
 
-          <div class="flex items-center gap-2.5">
-            <input
+          <div class="rounded-xl border border-outline bg-surface-container-low focus-within:bg-surface focus-within:border-primary focus-within:ring-2 focus-within:ring-primary/20 pl-3.5 pr-1.5 py-1.5 flex items-end gap-2 transition-colors">
+            <textarea
+              ref="textareaRef"
               v-model="input"
-              type="text"
+              rows="1"
               :disabled="isSending"
               aria-label="Nhập câu hỏi cho trợ lý AI"
-              placeholder="Hỏi bất kỳ điều gì về môn học hoặc tài liệu đã chọn..."
-              class="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl bg-surface-container-low focus:bg-surface border border-outline text-sm text-text-primary placeholder:text-text-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50"
+              placeholder="Hỏi bất kỳ điều gì về môn học đã chọn..."
+              class="flex-1 min-w-0 max-h-[180px] py-2 resize-none overflow-y-auto bg-transparent text-sm text-text-primary placeholder:text-text-muted leading-5 focus:outline-none disabled:opacity-50"
+              @input="resizeTextarea"
               @keydown="handleInputKeydown"
             />
             <Button
               type="submit"
               variant="primary"
-              size="md"
+              size="sm"
+              class="shrink-0"
               :is-loading="isSending"
             >
               Gửi
               <template #rightIcon>
-                <Send class="w-4 h-4" />
+                <Send class="w-3.5 h-3.5" />
               </template>
             </Button>
           </div>

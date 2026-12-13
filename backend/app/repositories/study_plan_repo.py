@@ -322,6 +322,54 @@ class StudyPlanRepository:
                 counts[row_cid] = (int(total_cnt or 0), int(completed_cnt or 0))
         return counts
 
+    async def get_overdue_item_counts_by_courses(
+        self,
+        user_id: uuid.UUID,
+        course_ids: list[uuid.UUID],
+        now: datetime,
+    ) -> dict[uuid.UUID, int]:
+        """Return count of uncompleted, non-dismissed study plan items past their deadline per course."""
+        if not course_ids:
+            return {}
+        if not hasattr(self, "session"):
+            overdue_fake: dict[uuid.UUID, int] = {}
+            for cid in course_ids:
+                items = await self.get_items_by_course(user_id=user_id, course_id=cid)
+                cnt = 0
+                for item in items:
+                    if item.status in ("completed", "dismissed"):
+                        continue
+                    deadline = item.scheduled_end or item.scheduled_start
+                    if deadline is None:
+                        continue
+                    deadline_utc = deadline if deadline.tzinfo else deadline.replace(tzinfo=UTC)
+                    if deadline_utc < now:
+                        cnt += 1
+                overdue_fake[cid] = cnt
+            return overdue_fake
+
+        deadline_expr = func.coalesce(StudyPlanItem.scheduled_end, StudyPlanItem.scheduled_start)
+        stmt = (
+            select(
+                StudyPlanItem.course_id,
+                func.count(StudyPlanItem.id),
+            )
+            .join(StudyPlan, StudyPlanItem.study_plan_id == StudyPlan.id)
+            .where(
+                StudyPlan.user_id == user_id,
+                StudyPlanItem.course_id.in_(course_ids),
+                StudyPlanItem.status.not_in(("completed", "dismissed")),
+                deadline_expr < now,
+            )
+            .group_by(StudyPlanItem.course_id)
+        )
+        res = await self.session.execute(stmt)
+        counts: dict[uuid.UUID, int] = {cid: 0 for cid in course_ids}
+        for row_cid, overdue_cnt in res.all():
+            if row_cid is not None:
+                counts[row_cid] = int(overdue_cnt or 0)
+        return counts
+
 
 def get_study_plan_repo(
     session: Annotated[AsyncSession, Depends(get_db)],

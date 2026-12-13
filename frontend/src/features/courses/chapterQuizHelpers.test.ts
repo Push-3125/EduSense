@@ -7,6 +7,7 @@ import {
   formatChapterBankDisplayTitle,
   getChapterExerciseButtonState,
   sanitizeQuestionCount,
+  selectLatestChapterBanks,
 } from './chapterQuizHelpers';
 
 function readSrc(relPath: string): string {
@@ -136,6 +137,139 @@ describe('T-M04 ChapterDetailPage 4-state exercise button lifecycle (BS-10, YC 1
     assert.equal(formatChapterBankDisplayTitle(banks[0], vMap), 'Chương 1: Phiên bản 1');
     assert.equal(formatChapterBankDisplayTitle(banks[1], vMap), 'Chương 1: Phiên bản 2');
     assert.equal(formatChapterBankDisplayTitle(banks[2], vMap), 'Chương 1: Phiên bản 3');
+  });
+
+  it('selectLatestChapterBanks keeps only the latest version per chapter sorted ascending', () => {
+    const banks = [
+      {
+        id: 'ch3-v1',
+        course_id: 'c1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 3,
+        name: 'Chương 3: Phiên bản 1',
+        created_at: '2026-11-29T01:00:00Z',
+      },
+      {
+        id: 'ch1-v1',
+        course_id: 'c1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 1,
+        name: 'Chương 1: Phiên bản 1',
+        created_at: '2026-11-28T01:00:00Z',
+      },
+      {
+        id: 'ch1-v3',
+        course_id: 'c1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 1,
+        name: 'Chương 1: Phiên bản 3',
+        created_at: '2026-11-30T01:00:00Z',
+      },
+      {
+        id: 'ch1-v2',
+        course_id: 'c1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 1,
+        name: 'Chương 1: Phiên bản 2',
+        created_at: '2026-11-29T01:00:00Z',
+      },
+      {
+        id: 'ch2-v1',
+        course_id: 'c1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 2,
+        name: 'Chương 2: Phiên bản 1',
+        created_at: '2026-11-29T02:00:00Z',
+      },
+      {
+        id: 'ch3-v2',
+        course_id: 'c1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 3,
+        name: 'Chương 3: Phiên bản 2',
+        created_at: '2026-11-30T02:00:00Z',
+      },
+      {
+        id: 'final-1',
+        course_id: 'c1',
+        bank_type: 'final',
+        preset_type: 'final',
+        chapter_index: null,
+        name: 'Tổng kết',
+        created_at: '2026-11-30T03:00:00Z',
+      },
+    ];
+    const vMap = buildChapterBankVersionMap(banks);
+    const latest = selectLatestChapterBanks(banks, vMap);
+    assert.deepEqual(
+      latest.map((b) => b.id),
+      ['ch1-v3', 'ch2-v1', 'ch3-v2'],
+    );
+    assert.equal(formatChapterBankDisplayTitle(latest[0], vMap), 'Chương 1: Phiên bản 3');
+  });
+
+  it('selectLatestChapterBanks breaks version ties by newest created_at and handles empty or unindexed banks', () => {
+    assert.deepEqual(selectLatestChapterBanks([]), []);
+
+    const tieBanks = [
+      {
+        id: 'b-older',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 1,
+        name: 'Ôn chương 1 cũ',
+        created_at: '2026-11-28T01:00:00Z',
+      },
+      {
+        id: 'b-newer',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 1,
+        name: 'Ôn chương 1 mới',
+        created_at: '2026-11-29T01:00:00Z',
+      },
+      {
+        id: 'b-unindexed',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: null,
+        name: 'Ôn tập chương tổng hợp',
+        created_at: '2026-11-27T01:00:00Z',
+      },
+    ];
+    const latestTie = selectLatestChapterBanks(tieBanks);
+    assert.deepEqual(
+      latestTie.map((b) => b.id),
+      ['b-newer', 'b-unindexed'],
+    );
+
+    const singleVersion = [
+      {
+        id: 'only-1',
+        bank_type: 'chapter',
+        preset_type: 'chapter_review',
+        chapter_index: 1,
+        name: 'Chương 1: Phiên bản 1',
+        created_at: '2026-11-28T01:00:00Z',
+      },
+    ];
+    assert.deepEqual(
+      selectLatestChapterBanks(singleVersion).map((b) => b.id),
+      ['only-1'],
+    );
+  });
+
+  it('CourseDetailPage uses selectLatestChapterBanks and links older versions to /practice', () => {
+    const courseDetail = readSrc('features/courses/CourseDetailPage.vue');
+    assert.ok(courseDetail.includes('selectLatestChapterBanks'));
+    assert.ok(courseDetail.includes('/practice?course_id='));
+    assert.ok(courseDetail.includes('olderCount'));
   });
 
   it('verifies BS-04 (no Bổ sung CLO link) and ChapterQuizConfigModal integration on ChapterDetailPage', () => {

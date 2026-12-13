@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
+
+MasteryStatus = Literal["not_started", "needs_attention", "on_track"]
 
 
 class CourseProgressResponseData(BaseModel):
@@ -19,6 +22,16 @@ class CourseProgressResponseData(BaseModel):
     progress_percent: float = Field(..., description="Completion percentage between 0 and 100")
     risk_status: str = Field(..., description="Risk category: on_track, at_risk, overdue")
     last_calculated_at: datetime = Field(..., description="Timestamp of calculation")
+    mastered_chapters: int = Field(
+        default=0, description="Number of chapters mastered with best graded score >= 75%"
+    )
+    total_chapters: int = Field(
+        default=0, description="Total number of chapters in the course"
+    )
+    mastery_status: MasteryStatus = Field(
+        default="not_started",
+        description="Single-source-of-truth mastery status: not_started, needs_attention, on_track",
+    )
 
 
 class DashboardProgressResponseData(BaseModel):
@@ -31,6 +44,15 @@ class DashboardProgressResponseData(BaseModel):
     overdue_count: int = Field(..., description="Count of courses with overdue items")
     courses: list[CourseProgressResponseData] = Field(..., description="List of course progress details")
     upcoming_urgent_deadlines: int = Field(..., description="Count of urgent pending items within 7 days")
+    not_started_count: int = Field(
+        default=0, description="Count of courses with mastery_status == 'not_started'"
+    )
+    needs_attention_count: int = Field(
+        default=0, description="Count of courses with mastery_status == 'needs_attention'"
+    )
+    mastery_on_track_count: int = Field(
+        default=0, description="Count of courses with mastery_status == 'on_track'"
+    )
 
 
 class CourseProgressResponse(BaseModel):

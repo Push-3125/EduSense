@@ -96,6 +96,11 @@ const triggerExport = async (
       variant="outline"
       size="sm"
       class="whitespace-nowrap"
+      :title="
+        canExportWithAnswers
+          ? 'Xuất đề (đã mở khóa đáp án & giải thích)'
+          : 'Xuất chỉ đề bài (hoàn thành bài làm để mở khóa đáp án)'
+      "
       :disabled="disabled || Boolean(activeActionKey)"
       :is-loading="Boolean(activeActionKey)"
       :aria-expanded="isMenuOpen"

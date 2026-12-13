@@ -26,6 +26,7 @@ import {
   useSubmitAttempt,
 } from './composables';
 import { buildAnswerText } from './answerUtils';
+import { resolveAttemptBackDestination } from './attemptNavigation';
 import {
   clearPracticeDraft,
   loadPracticeDraft,
@@ -44,6 +45,9 @@ const bankId = computed(() =>
 );
 const attemptIdParam = computed(() =>
   typeof route.query.attempt_id === 'string' ? route.query.attempt_id : null
+);
+const fromParam = computed(() =>
+  typeof route.query.from === 'string' ? route.query.from : null
 );
 
 const attemptId = ref<string | null>(attemptIdParam.value);
@@ -70,6 +74,9 @@ watch(attemptIdParam, (val) => {
 
 // API Queries & Mutations
 const { data: bankData, isLoading: isLoadingBank } = useQuestionBankDetail(bankId);
+const backDestination = computed(() =>
+  resolveAttemptBackDestination(fromParam.value, bankData.value)
+);
 const startAttemptMutation = useStartAttempt();
 const submitAttemptMutation = useSubmitAttempt();
 const regradeAttemptMutation = useRegradeAttempt();
@@ -518,11 +525,11 @@ const questionCards = computed(() =>
     <!-- Top Navigation -->
     <div class="flex items-center justify-between">
       <RouterLink
-        to="/practice"
+        :to="backDestination.to"
         class="inline-flex items-center gap-1.5 text-xs text-[#7C3AED] hover:underline font-bold"
       >
         <ArrowLeft class="w-3.5 h-3.5" />
-        Quay lại Ngân hàng đề
+        {{ backDestination.label }}
       </RouterLink>
 
       <div
@@ -956,8 +963,8 @@ const questionCards = computed(() =>
     </div>
 
     <!-- Action Footer -->
-    <div v-if="!isLoading" class="flex justify-end gap-3 pt-4">
-      <div v-if="isGradingFailed" class="flex items-center gap-3">
+    <div v-if="!isLoading" class="flex flex-wrap items-center justify-end gap-3 pt-4">
+      <template v-if="isGradingFailed">
         <Button
           variant="danger"
           size="md"
@@ -972,12 +979,9 @@ const questionCards = computed(() =>
         <Button variant="outline" size="md" @click="handleRetake">
           Làm lượt mới
         </Button>
-        <Button variant="outline" size="md" @click="router.push('/practice')">
-          Về danh sách đề
-        </Button>
-      </div>
+      </template>
 
-      <div v-else-if="isPendingRegrade" class="flex flex-wrap items-center gap-3">
+      <template v-else-if="isPendingRegrade">
         <Button
           variant="primary"
           size="md"
@@ -989,12 +993,9 @@ const questionCards = computed(() =>
           </template>
           Chấm lại câu tự luận
         </Button>
-        <Button variant="outline" size="md" @click="router.push('/practice')">
-          Về danh sách đề
-        </Button>
-      </div>
+      </template>
 
-      <div v-else-if="isGraded" class="flex flex-wrap items-center gap-3">
+      <template v-else-if="isGraded">
         <ExportButtons
           v-if="attemptData?.id"
           target="attempt"
@@ -1006,13 +1007,19 @@ const questionCards = computed(() =>
           </template>
           Làm lại đề này
         </Button>
-        <Button variant="primary" size="md" @click="router.push('/practice')">
-          Về danh sách đề
-        </Button>
-      </div>
+      </template>
 
       <Button
-        v-else-if="isInProgress && !isWaitingForGrading"
+        v-if="isGradingFailed || isPendingRegrade || isGraded"
+        :variant="isGraded ? 'primary' : 'outline'"
+        size="md"
+        @click="router.push(backDestination.to)"
+      >
+        {{ backDestination.label }}
+      </Button>
+
+      <Button
+        v-if="isInProgress && !isWaitingForGrading"
         variant="primary"
         size="lg"
         :disabled="submitAttemptMutation.isPending.value"

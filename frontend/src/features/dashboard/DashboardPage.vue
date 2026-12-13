@@ -26,6 +26,7 @@ import {
 import { getDeadlineUrgency } from './urgencyUtils';
 import WeaknessRemediationCard from '../practice/components/WeaknessRemediationCard.vue';
 import { EDUSENSE_3D_ASSETS } from '../../components/ui/edusenseAssets';
+import { formatChapterDisplayText } from '../../utils/chapterTitle';
 
 const authStore = useAuthStore();
 const uiStore = useUIStore();
@@ -72,10 +73,23 @@ const displayName = computed(() => {
 
 const totalCourses = computed(() => progress.value?.total_courses ?? 0);
 const overallPercent = computed(() => Math.round(progress.value?.overall_progress_percent ?? 0));
-const onTrackCount = computed(() => progress.value?.on_track_count ?? 0);
-const atRiskCount = computed(() => progress.value?.at_risk_count ?? 0);
 const overdueCount = computed(() => progress.value?.overdue_count ?? 0);
 const coursesList = computed(() => progress.value?.courses ?? []);
+const masteryOnTrackCount = computed(
+  () =>
+    progress.value?.mastery_on_track_count ??
+    coursesList.value.filter((c) => c.mastery_status === 'on_track').length,
+);
+const needsAttentionCount = computed(
+  () =>
+    progress.value?.needs_attention_count ??
+    coursesList.value.filter((c) => c.mastery_status === 'needs_attention').length,
+);
+const notStartedCount = computed(
+  () =>
+    progress.value?.not_started_count ??
+    coursesList.value.filter((c) => c.mastery_status === 'not_started').length,
+);
 const upcomingUrgentCount = computed(() =>
   typeof progress.value?.upcoming_urgent_deadlines === 'number'
     ? progress.value.upcoming_urgent_deadlines
@@ -238,9 +252,11 @@ const formatShortDate = (iso: string) =>
           </h2>
 
           <p class="text-xs sm:text-sm text-white/90 mb-5 leading-relaxed max-w-xl">
-            Hệ thống đã tổng hợp từ {{ totalCourses }} khóa học đang theo dõi. Có {{ onTrackCount }} khóa học đang đúng tiến độ{{
-              atRiskCount > 0 ? `, ${atRiskCount} khóa học cần tăng tốc ôn tập` : ''
-            }}{{ overdueCount > 0 ? ` và ${overdueCount} việc quá hạn cần xử lý ngay.` : '.' }}
+            Hệ thống đã tổng hợp từ {{ totalCourses }} khóa học đang theo dõi. Có {{ masteryOnTrackCount }} khóa học ổn định{{
+              needsAttentionCount > 0 ? `, ${needsAttentionCount} khóa học cần củng cố` : ''
+            }}{{ notStartedCount > 0 ? `, ${notStartedCount} khóa học chưa bắt đầu` : '' }}{{
+              overdueCount > 0 ? ` và ${overdueCount} việc quá hạn cần xử lý ngay.` : '.'
+            }}
           </p>
 
           <div class="flex flex-wrap items-center gap-3">
@@ -302,7 +318,7 @@ const formatShortDate = (iso: string) =>
           <div>
             <p class="text-xs text-[#64748B] font-semibold">Đúng tiến độ</p>
             <p class="text-lg font-extrabold text-[#334155] mt-0.5 tabular-nums">
-              {{ onTrackCount }} khóa học
+              {{ masteryOnTrackCount }} khóa học
             </p>
           </div>
         </div>
@@ -373,13 +389,28 @@ const formatShortDate = (iso: string) =>
                   Phân bổ nhịp độ học tập ({{ coursesList.length }} học phần)
                 </p>
                 <p class="text-[11px] text-[#64748B]">
-                  {{ onTrackCount }} môn đúng tiến độ • {{ atRiskCount }} môn cần chú ý
+                  {{ masteryOnTrackCount }} ổn định • {{ needsAttentionCount }} cần củng cố • {{ notStartedCount }} chưa bắt đầu
                 </p>
               </div>
             </div>
-            <div class="flex items-center gap-2 text-[11px] font-mono font-bold">
-              <span class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200">
-                Ổn định: {{ onTrackCount }}
+            <div class="flex flex-wrap items-center gap-2 text-[11px] font-mono font-bold">
+              <span
+                v-if="masteryOnTrackCount > 0"
+                class="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200"
+              >
+                Ổn định: {{ masteryOnTrackCount }}
+              </span>
+              <span
+                v-if="needsAttentionCount > 0"
+                class="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-700 border border-amber-200"
+              >
+                Cần củng cố: {{ needsAttentionCount }}
+              </span>
+              <span
+                v-if="notStartedCount > 0"
+                class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-600 border border-slate-200"
+              >
+                Chưa bắt đầu: {{ notStartedCount }}
               </span>
               <span
                 v-if="overdueCount > 0"
@@ -411,9 +442,11 @@ const formatShortDate = (iso: string) =>
                     {{ c.course_name }}
                   </span>
                 </div>
-                <span class="text-xs font-mono font-extrabold text-[#6D28D9] tabular-nums shrink-0">
-                  {{ Math.round(c.progress_percent ?? 0) }}% hoàn thành
-                </span>
+                <div class="flex items-center gap-2 shrink-0">
+                  <span class="text-xs font-mono font-extrabold text-[#6D28D9] tabular-nums">
+                    {{ Math.round(c.progress_percent ?? 0) }}% hoàn thành
+                  </span>
+                </div>
               </div>
               <div class="w-full h-2.5 bg-[#E5E7EB] rounded-full overflow-hidden">
                 <div
@@ -421,6 +454,9 @@ const formatShortDate = (iso: string) =>
                   :style="{ width: `${Math.round(c.progress_percent ?? 0)}%` }"
                 />
               </div>
+              <p class="mt-2 text-[11px] font-medium text-[#64748B] tabular-nums">
+                Đạt chuẩn (≥75%): {{ c.mastered_chapters ?? 0 }}/{{ c.total_chapters ?? 0 }} chương
+              </p>
             </RouterLink>
           </div>
         </div>
@@ -472,7 +508,7 @@ const formatShortDate = (iso: string) =>
                   </span>
                 </div>
                 <p class="text-xs font-bold text-[#334155] group-hover:text-[#7C3AED] transition-colors truncate">
-                  {{ ev.title }}
+                  {{ formatChapterDisplayText(ev.title) }}
                 </p>
               </div>
             </RouterLink>
@@ -518,7 +554,7 @@ const formatShortDate = (iso: string) =>
                   </span>
                 </div>
                 <p class="text-xs font-bold text-[#334155] group-hover:text-[#7C3AED] transition-colors truncate">
-                  {{ ev.title }}
+                  {{ formatChapterDisplayText(ev.title) }}
                 </p>
               </div>
               <Badge

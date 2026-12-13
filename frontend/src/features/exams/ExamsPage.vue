@@ -154,7 +154,7 @@ const handleOpenExam = async (exam: ExamData) => {
   startingExamId.value = exam.id;
   try {
     const res = await startAttemptMutation.mutateAsync(matchedBank.id);
-    router.push(`/practice/${matchedBank.id}/attempt?attempt_id=${res.attempt_id}`);
+    router.push(`/practice/${matchedBank.id}/attempt?attempt_id=${res.attempt_id}&from=exams`);
   } catch (err) {
     uiStore.addToast({
       title: 'Không thể bắt đầu bài thi',

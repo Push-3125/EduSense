@@ -66,6 +66,9 @@ def _to_course_progress_data(dto: CourseProgressDTO) -> CourseProgressResponseDa
         progress_percent=dto.progress_percent,
         risk_status=dto.risk_status,
         last_calculated_at=dto.last_calculated_at,
+        mastered_chapters=dto.mastered_chapters,
+        total_chapters=dto.total_chapters,
+        mastery_status=dto.mastery_status,
     )
 
 
@@ -78,6 +81,9 @@ def _to_dashboard_data(dto: DashboardProgressDTO) -> DashboardProgressResponseDa
         overdue_count=dto.overdue_count,
         courses=[_to_course_progress_data(c) for c in dto.courses],
         upcoming_urgent_deadlines=dto.upcoming_urgent_deadlines,
+        not_started_count=dto.not_started_count,
+        needs_attention_count=dto.needs_attention_count,
+        mastery_on_track_count=dto.mastery_on_track_count,
     )
 
 
