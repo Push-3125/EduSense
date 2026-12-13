@@ -129,6 +129,8 @@ def _to_summary_data(
         is_edited=bool(getattr(dto, "is_edited", False)),
         clo_ids=list(getattr(dto, "clo_ids", None) or []),
         summary_scope_mode=getattr(dto, "summary_scope_mode", None) or "document_outline",
+        based_on_structure_version=getattr(dto, "based_on_structure_version", None),
+        is_overview_stale=bool(getattr(dto, "is_overview_stale", False)),
         has_syllabus=has_syllabus,
         reference_mode=reference_mode,
         syllabus_status_message=syllabus_status_message,
@@ -158,6 +160,9 @@ def _to_chapter_detail_data(detail: Any) -> ChapterDetailData:
         status=detail.status,
         is_edited=bool(getattr(detail, "is_edited", False)),
         has_summary=bool(getattr(detail, "has_summary", False)),
+        content_version=int(getattr(detail, "content_version", 0) or 0),
+        summary_based_on_version=getattr(detail, "summary_based_on_version", None),
+        is_summary_stale=bool(getattr(detail, "is_summary_stale", False)),
         clo_ids=list(getattr(detail, "clo_ids", None) or []),
         summary_scope_mode=getattr(detail, "summary_scope_mode", None) or "chapter_current",
         created_at=detail.created_at,
@@ -659,6 +664,9 @@ async def list_course_chapters(
                     status=ch.status,
                     is_edited=ch.is_edited,
                     has_summary=ch.has_summary,
+                    content_version=int(getattr(ch, "content_version", 0) or 0),
+                    summary_based_on_version=getattr(ch, "summary_based_on_version", None),
+                    is_summary_stale=bool(getattr(ch, "is_summary_stale", False)),
                     clo_ids=ch.clo_ids,
                     summary_scope_mode=ch.summary_scope_mode,
                     updated_at=ch.updated_at,
@@ -732,6 +740,21 @@ async def summarize_course_chapter(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (ChapterEditedConflictError, ChapterLockTimeoutError, ChapterAlreadyGeneratingError) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except GeminiRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Google Gemini rate limit reached. Please try again shortly.",
+        ) from exc
+    except GeminiCircuitOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI service circuit breaker open due to high upstream failure rate.",
+        ) from exc
+    except GeminiTimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="AI generation timed out. Please try again.",
+        ) from exc
     except QuotaExceededError as exc:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,

@@ -218,6 +218,8 @@ class CourseSummaryData(BaseModel):
     is_edited: bool = False
     clo_ids: list[str] = Field(default_factory=list)
     summary_scope_mode: str = "document_outline"
+    based_on_structure_version: int | None = None
+    is_overview_stale: bool = False
     has_syllabus: bool = False
     reference_mode: str = "content_driven"
     syllabus_status_message: str | None = None
@@ -250,6 +252,9 @@ class ChapterListItemData(BaseModel):
     status: str = "pending"
     is_edited: bool = False
     has_summary: bool = False
+    content_version: int = 0
+    summary_based_on_version: int | None = None
+    is_summary_stale: bool = False
     clo_ids: list[str] = Field(default_factory=list)
     summary_scope_mode: str = "chapter_current"
     updated_at: datetime
@@ -294,6 +299,9 @@ class ChapterDetailData(BaseModel):
     status: str = "pending"
     is_edited: bool = False
     has_summary: bool = False
+    content_version: int = 0
+    summary_based_on_version: int | None = None
+    is_summary_stale: bool = False
     clo_ids: list[str] = Field(default_factory=list)
     summary_scope_mode: str = "chapter_current"
     created_at: datetime

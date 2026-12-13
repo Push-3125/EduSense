@@ -363,6 +363,19 @@ class DocumentChunkRepository:
         await self.session.flush()
         return int(getattr(result, "rowcount", 0) or 0)
 
+    async def list_chapter_ids_by_document(self, document_id: uuid.UUID) -> list[uuid.UUID]:
+        """List distinct non-null chapter_ids referenced by chunks of a document."""
+        stmt = (
+            select(DocumentChunk.chapter_id)
+            .where(
+                DocumentChunk.document_id == document_id,
+                DocumentChunk.chapter_id.is_not(None),
+            )
+            .distinct()
+        )
+        rows = (await self.session.scalars(stmt)).all()
+        return [cid for cid in rows if cid is not None]
+
     async def get_chunks_by_chapter(
         self,
         user_id: uuid.UUID,

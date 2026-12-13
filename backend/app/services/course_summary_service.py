@@ -14,6 +14,7 @@ Adheres strictly to EduSense Invariants & Audit fixes:
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import time
@@ -29,14 +30,20 @@ from app.clients.ai_client import (
     get_llm_client,
 )
 from app.clients.redis_client import get_redis_client
-from app.core.errors import GeminiAdapterError, TokenBudgetUnavailableError
+from app.core.errors import GeminiAdapterError, GeminiTimeoutError, TokenBudgetUnavailableError
 from app.core.interfaces import (
     EmbeddingAdapterProtocol,
     LLMAdapterProtocol,
     UsageLoggerProtocol,
 )
 from app.core.prompts import AI_JSON_FORMAT_INSTRUCTIONS
-from app.repositories.chapter_repo import ChapterRepository, get_chapter_repo
+from app.repositories.chapter_repo import (
+    ChapterRepository,
+    get_chapter_repo,
+)
+from app.repositories.chapter_repo import (
+    supports_repo_method as _has_summary_repo_async,
+)
 from app.repositories.chunk_repo import DocumentChunkRepository, get_chunk_repo
 from app.repositories.clo_repo import CLORepository, get_clo_repo
 from app.repositories.course_repo import CourseRepository, get_course_repo
@@ -64,6 +71,8 @@ from app.services.token_budget_service import (
 from app.services.usage_service import get_usage_logger
 
 logger = logging.getLogger(__name__)
+
+COURSE_SUMMARY_LLM_TIMEOUT_SECONDS: float = 150.0
 
 VALID_COURSE_SCOPE_MODES: set[str] = {
     "chapter_current",
@@ -230,7 +239,12 @@ class CourseSummaryService:
         syllabus_status_message = None if has_syllabus else CONTENT_DRIVEN_STATUS_MESSAGE
 
         summary = await self.summary_repo.get_by_course_id(course_id=course_id, user_id=user_id)
-        dto = CourseSummaryDTO.from_orm(summary) if summary else None
+        course_version = int(getattr(course, "chapter_structure_version", 0) or 0)
+        dto = (
+            CourseSummaryDTO.from_orm(summary, course_structure_version=course_version)
+            if summary
+            else None
+        )
         return dto, {
             "has_syllabus": has_syllabus,
             "reference_mode": reference_mode,
@@ -308,9 +322,10 @@ class CourseSummaryService:
         # 2. Check existing summary & 409 overwrite guard for manually edited summaries (YC 1/4)
         # Audit #40: chapter_cluster / chapter_current never overwrite an existing document_outline,
         # so only enforce 409 overwrite conflict when regenerating document_outline.
+        course_version = int(getattr(course, "chapter_structure_version", 0) or 0)
         existing = await self.summary_repo.get_by_course_id(course_id=course_id, user_id=user_id)
         if existing and not force_refresh and clean_scope == "document_outline":
-            return CourseSummaryDTO.from_orm(existing)
+            return CourseSummaryDTO.from_orm(existing, course_structure_version=course_version)
         if (
             clean_scope == "document_outline"
             and existing
@@ -347,6 +362,14 @@ class CourseSummaryService:
         existing_summary: Any | None,
     ) -> CourseSummaryDTO:
         course_id = course.id
+        course_name = course.name
+        course_syllabus_clos = list(getattr(course, "syllabus_clos", None) or [])
+        existing_summary_id = getattr(existing_summary, "id", None)
+        start_structure_version = int(getattr(course, "chapter_structure_version", 0) or 0)
+        preserve_existing_outline = (
+            clean_scope != "document_outline" and existing_summary is not None
+        )
+
         docs, _ = await self.document_repo.list_documents(
             user_id=user_id,
             course_id=course_id,
@@ -448,10 +471,10 @@ class CourseSummaryService:
                 course_clos = await self.clo_repo.list_by_course(course_id=course_id, user_id=user_id)
                 target_clo_ids = [str(c.id) for c in course_clos]
                 clo_context = build_sanitized_clo_context(course_clos, self.sanitizer)
-            elif getattr(course, "syllabus_clos", None):
-                clo_context = build_sanitized_clo_context(list(course.syllabus_clos), self.sanitizer)
+            elif course_syllabus_clos:
+                clo_context = build_sanitized_clo_context(course_syllabus_clos, self.sanitizer)
 
-        safe_course_name = sanitize_clo_text(course.name, self.sanitizer, 150)
+        safe_course_name = sanitize_clo_text(course_name, self.sanitizer, 150)
 
         scope_guidance = {
             "chapter_cluster": (
@@ -496,7 +519,36 @@ class CourseSummaryService:
             feature="course_summary",
         )
 
+        existing_chapter_outline = [
+            {
+                "chapter_index": ch.chapter_index,
+                "title": getattr(ch, "title", None) or f"Chương {ch.chapter_index}",
+                "description": getattr(ch, "short_description", None) or "",
+                "key_topics": list(getattr(ch, "key_topics", None) or []),
+            }
+            for ch in existing_chapters
+        ]
+        fallback_doc_title = (
+            sorted_docs[0].title
+            if sorted_docs and getattr(sorted_docs[0], "title", None)
+            else "Chương 1: Nội dung tài liệu"
+        )
+
         budget = get_feature_token_budget("course_summary")
+        claimed_seq: int | None = None
+        if not preserve_existing_outline and _has_summary_repo_async(
+            self.summary_repo, "claim_generation_seq", CourseSummaryRepository
+        ):
+            claimed_seq = await self.summary_repo.claim_generation_seq(
+                course_id=course_id,
+                user_id=user_id,
+            )
+            sum_sess = getattr(self.summary_repo, "session", None)
+            if sum_sess is not None and hasattr(sum_sess, "commit"):
+                c_res = sum_sess.commit()
+                if inspect.isawaitable(c_res):
+                    await c_res
+
         start_time = time.monotonic()
 
         async def _call_course_llm(system_inst: str, route_ollama: bool) -> GeneratedCourseSummary:
@@ -522,20 +574,28 @@ class CourseSummaryService:
                         parts.append(desc)
             return "\n".join(p for p in parts if p)
 
-        outcome = await run_grounded_generation(
-            user_id=user_id,
-            plan_code=plan_code,
-            system_instruction=budgeted.system_instruction,
-            user_content=budgeted.user_content,
-            max_output_tokens=budget.max_output_tokens,
-            source_texts=list(budgeted.kept_contexts) or context_blocks,
-            generate_fn=_call_course_llm,
-            extract_text_fn=_build_grounding_payload,
-            token_budget_service=self.token_budget_service,
-            quota_service=self.quota_service,
-            embedding_adapter=self.embedding_adapter,
-            log_label="Course summary",
-        )
+        try:
+            outcome = await asyncio.wait_for(
+                run_grounded_generation(
+                    user_id=user_id,
+                    plan_code=plan_code,
+                    system_instruction=budgeted.system_instruction,
+                    user_content=budgeted.user_content,
+                    max_output_tokens=budget.max_output_tokens,
+                    source_texts=list(budgeted.kept_contexts) or context_blocks,
+                    generate_fn=_call_course_llm,
+                    extract_text_fn=_build_grounding_payload,
+                    token_budget_service=self.token_budget_service,
+                    quota_service=self.quota_service,
+                    embedding_adapter=self.embedding_adapter,
+                    log_label="Course summary",
+                ),
+                timeout=COURSE_SUMMARY_LLM_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise GeminiTimeoutError(
+                f"Course summary generation timed out after {COURSE_SUMMARY_LLM_TIMEOUT_SECONDS:.0f}s."
+            ) from exc
         generated = outcome.result
         conf_score = outcome.confidence_score
         conf_level = outcome.confidence_level
@@ -567,29 +627,16 @@ class CourseSummaryService:
         latency_ms = int((time.monotonic() - start_time) * 1000)
         chapters_data = [c.model_dump() for c in (generated.chapters or [])]
         concepts_data = [k.model_dump() for k in (generated.key_concepts or [])]
-        overview_text = (generated.overview or f"Tổng quan nội dung tài liệu môn học {course.name}").strip()
+        overview_text = (generated.overview or f"Tổng quan nội dung tài liệu môn học {course_name}").strip()
 
         # Preserve real course_chapters structure in document_outline instead of letting AI invent/rename chapters
-        if clean_scope == "document_outline" and existing_chapters:
-            chapters_data = [
-                {
-                    "chapter_index": ch.chapter_index,
-                    "title": getattr(ch, "title", None) or f"Chương {ch.chapter_index}",
-                    "description": getattr(ch, "short_description", None) or "",
-                    "key_topics": list(getattr(ch, "key_topics", None) or []),
-                }
-                for ch in existing_chapters
-            ]
+        if clean_scope == "document_outline" and existing_chapter_outline:
+            chapters_data = existing_chapter_outline
         elif not chapters_data:
-            fallback_title = (
-                sorted_docs[0].title
-                if sorted_docs and getattr(sorted_docs[0], "title", None)
-                else "Chương 1: Nội dung tài liệu"
-            )
             chapters_data = [
                 {
                     "chapter_index": 1,
-                    "title": fallback_title,
+                    "title": fallback_doc_title,
                     "description": "",
                     "key_topics": [],
                 }
@@ -597,10 +644,6 @@ class CourseSummaryService:
 
         # Audit #40: When generating chapter_cluster or chapter_current while a course document_outline
         # already exists, NEVER overwrite course_summaries.overview in DB — return the scoped synthesis DTO directly.
-        preserve_existing_outline = (
-            clean_scope != "document_outline" and existing_summary is not None
-        )
-        existing_summary_id = getattr(existing_summary, "id", None)
         will_sync_chapters = (
             self.chapter_repo is not None
             and clean_scope == "document_outline"
@@ -615,24 +658,73 @@ class CourseSummaryService:
                 )
 
         summary: Any | None = None
+        cas_superseded = False
         if not preserve_existing_outline:
-            summary = await self.summary_repo.upsert_summary(
+            if _has_summary_repo_async(
+                self.summary_repo, "upsert_summary_cas", CourseSummaryRepository
+            ):
+                summary = await self.summary_repo.upsert_summary_cas(
+                    course_id=course_id,
+                    user_id=user_id,
+                    overview=overview_text,
+                    chapters=chapters_data,
+                    key_concepts=concepts_data,
+                    source_document_ids=source_doc_ids,
+                    model_name=resolved_model,
+                    start_structure_version=start_structure_version,
+                    expected_generation_seq=claimed_seq,
+                    status="completed",
+                    is_edited=False,
+                    clo_ids=target_clo_ids,
+                    summary_scope_mode=clean_scope,
+                )
+                if summary is None:
+                    cas_superseded = True
+            else:
+                summary = await self.summary_repo.upsert_summary(
+                    course_id=course_id,
+                    user_id=user_id,
+                    overview=overview_text,
+                    chapters=chapters_data,
+                    key_concepts=concepts_data,
+                    source_document_ids=source_doc_ids,
+                    model_name=resolved_model,
+                    status="completed",
+                    is_edited=False,
+                    clo_ids=target_clo_ids,
+                    summary_scope_mode=clean_scope,
+                )
+
+        if cas_superseded:
+            logger.warning(
+                "Skipping stale course summary persistence for course %s (start_v=%s, claimed_seq=%s).",
+                course_id,
+                start_structure_version,
+                claimed_seq,
+            )
+            latest_summary = await self.summary_repo.get_by_course_id(
                 course_id=course_id,
                 user_id=user_id,
-                overview=overview_text,
-                chapters=chapters_data,
-                key_concepts=concepts_data,
-                source_document_ids=source_doc_ids,
-                model_name=resolved_model,
-                status="completed",
-                is_edited=False,
-                clo_ids=target_clo_ids,
-                summary_scope_mode=clean_scope,
             )
+            latest_course = await self.course_repo.get_by_id(course_id=course_id, user_id=user_id)
+            latest_version = int(
+                getattr(latest_course or course, "chapter_structure_version", start_structure_version)
+                or 0
+            )
+            if latest_summary is not None:
+                return CourseSummaryDTO.from_orm(
+                    latest_summary,
+                    course_structure_version=latest_version,
+                )
 
         # Sync chapters ONLY for document_outline when course_chapters has no chapters yet,
         # and NEVER overwrite manually edited chapters (YC 1 / QĐ #8 Phương án A)!
-        if self.chapter_repo is not None and clean_scope == "document_outline" and not existing_chapters:
+        if (
+            not cas_superseded
+            and self.chapter_repo is not None
+            and clean_scope == "document_outline"
+            and not existing_chapters
+        ):
             for pos, chap in enumerate(chapters_data, start=1):
                 chap_idx = int(chap.get("chapter_index") or pos)
                 existing_ch = await self.chapter_repo.get_by_course_and_index(
@@ -695,7 +787,12 @@ class CourseSummaryService:
                     await commit_res
 
         if summary is not None:
-            return CourseSummaryDTO.from_orm(summary)
+            latest_course = await self.course_repo.get_by_id(course_id=course_id, user_id=user_id)
+            latest_version = int(
+                getattr(latest_course or course, "chapter_structure_version", start_structure_version)
+                or 0
+            )
+            return CourseSummaryDTO.from_orm(summary, course_structure_version=latest_version)
 
         now_utc = datetime.now(UTC)
         return CourseSummaryDTO(
@@ -748,6 +845,7 @@ def get_course_summary_service(
 
 
 __all__ = [
+    "COURSE_SUMMARY_LLM_TIMEOUT_SECONDS",
     "VALID_COURSE_SCOPE_MODES",
     "ChapterItem",
     "ConceptItem",

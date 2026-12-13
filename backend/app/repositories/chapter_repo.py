@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import uuid
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import delete, event, func, select, text
+from sqlalchemy import delete, event, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
@@ -25,6 +26,22 @@ logger = logging.getLogger("edusense.repositories.chapter")
 
 CHAPTER_LOCK_NAMESPACE = 64001
 CHAPTER_LOCK_SESSION_INFO_KEY = "chapter_lock_course_ids"
+
+
+def supports_repo_method(
+    repo: Any,
+    name: str,
+    base_cls: type[Any] | None = None,
+) -> bool:
+    """Return True if an async repository extension method is safe to invoke on real repos or explicit stubs."""
+    if base_cls is not None and isinstance(repo, base_cls):
+        return getattr(repo, "session", None) is not None and inspect.iscoroutinefunction(
+            getattr(repo, name, None)
+        )
+    repo_dict = getattr(repo, "__dict__", {})
+    if type(repo).__module__ == "unittest.mock":
+        return name in repo_dict and inspect.iscoroutinefunction(repo_dict[name])
+    return inspect.iscoroutinefunction(getattr(repo, name, None))
 
 
 @event.listens_for(Session, "after_transaction_end")
@@ -135,8 +152,9 @@ class ChapterRepository:
         chapter_id: uuid.UUID,
         user_id: uuid.UUID,
         previous_status: str,
-    ) -> None:
-        """Revert 'generating' status in a fresh AsyncSession isolated from cancelled tx."""
+        expected_generation_seq: int | None = None,
+    ) -> bool:
+        """Conditionally revert 'generating' status in a fresh AsyncSession only if still owned."""
         bind = self.session.get_bind()
         if isinstance(bind, Engine):
             async_bind = AsyncEngine(bind)
@@ -145,16 +163,106 @@ class ChapterRepository:
         async with AsyncSession(async_bind, expire_on_commit=False) as cleanup_session:
             cleanup_repo = ChapterRepository(cleanup_session)
             await cleanup_repo.acquire_course_lock(course_id, lock_timeout_ms=3000)
-            revert_chapter = await cleanup_repo.get_by_course_and_id(
-                course_id=course_id, chapter_id=chapter_id, user_id=user_id
-            )
-            if revert_chapter is not None and revert_chapter.status == "generating":
-                await cleanup_repo.update(
-                    revert_chapter,
+            conditions = [
+                CourseChapter.id == chapter_id,
+                CourseChapter.course_id == course_id,
+                CourseChapter.user_id == user_id,
+                CourseChapter.status == "generating",
+            ]
+            if expected_generation_seq is not None:
+                conditions.append(CourseChapter.summary_generation_seq == expected_generation_seq)
+            stmt = (
+                update(CourseChapter)
+                .where(*conditions)
+                .values(
                     status=previous_status,
                     generating_started_at=None,
+                    updated_at=datetime.now(UTC),
                 )
+            )
+            res = await cleanup_session.execute(stmt)
             await cleanup_session.commit()
+            return bool(int(getattr(res, "rowcount", 0) or 0) > 0)
+
+    async def increment_content_version(
+        self,
+        chapter_ids: list[uuid.UUID],
+        *,
+        course_id: uuid.UUID,
+    ) -> int:
+        """Explicitly increment content_version for affected chapters while holding course lock."""
+        self._assert_lock_held(course_id)
+        unique_ids = list({cid for cid in chapter_ids if cid is not None})
+        if not unique_ids:
+            return 0
+        stmt = (
+            update(CourseChapter)
+            .where(
+                CourseChapter.course_id == course_id,
+                CourseChapter.id.in_(unique_ids),
+            )
+            .values(
+                content_version=CourseChapter.content_version + 1,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        res = await self.session.execute(stmt)
+        await self.session.flush()
+        expire_all = getattr(self.session, "expire_all", None)
+        if callable(expire_all):
+            expire_all()
+        return int(getattr(res, "rowcount", 0) or 0)
+
+    async def update_summary_cas(
+        self,
+        *,
+        course_id: uuid.UUID,
+        chapter_id: uuid.UUID,
+        user_id: uuid.UUID,
+        expected_generation_seq: int,
+        start_content_version: int,
+        title: str,
+        short_description: str,
+        detailed_summary: str,
+        key_topics: list[Any],
+        key_concepts: list[Any],
+        status: str,
+        clo_ids: list[Any],
+        summary_scope_mode: str = "chapter_current",
+    ) -> CourseChapter | None:
+        """Persist chapter summary only if ownership seq matches and version is not stale (CAS <=)."""
+        self._assert_lock_held(course_id)
+        stmt = (
+            update(CourseChapter)
+            .where(
+                CourseChapter.id == chapter_id,
+                CourseChapter.course_id == course_id,
+                CourseChapter.user_id == user_id,
+                CourseChapter.summary_generation_seq == expected_generation_seq,
+                func.coalesce(CourseChapter.summary_based_on_version, -1) <= start_content_version,
+            )
+            .values(
+                title=title.strip()[:500],
+                short_description=short_description,
+                detailed_summary=detailed_summary,
+                key_topics=key_topics,
+                key_concepts=key_concepts,
+                status=status,
+                generating_started_at=None,
+                is_edited=False,
+                clo_ids=clo_ids,
+                summary_scope_mode=summary_scope_mode,
+                summary_based_on_version=start_content_version,
+                updated_at=datetime.now(UTC),
+            )
+            .returning(CourseChapter)
+        )
+        res = await self.session.execute(
+            stmt,
+            execution_options={"populate_existing": True},
+        )
+        await self.session.flush()
+        return res.scalar_one_or_none()
 
     @staticmethod
     def _is_strict_lock_guard_env() -> bool:
@@ -400,6 +508,9 @@ class ChapterRepository:
             "source_mode",
             "status",
             "generating_started_at",
+            "content_version",
+            "summary_based_on_version",
+            "summary_generation_seq",
             "is_edited",
             "clo_ids",
             "summary_scope_mode",
@@ -451,4 +562,5 @@ __all__ = [
     "assert_course_chapter_lock_held",
     "effective_origin_mode",
     "get_chapter_repo",
+    "supports_repo_method",
 ]

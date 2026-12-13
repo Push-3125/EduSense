@@ -5,11 +5,12 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.models.course import Course
+from app.repositories.chapter_repo import assert_course_chapter_lock_held
 
 
 class CourseRepository:
@@ -303,6 +304,33 @@ class CourseRepository:
         course.updated_at = datetime.now(UTC)
         await self.session.flush()
         return course
+
+    async def increment_chapter_structure_version(
+        self,
+        course_id: uuid.UUID,
+        user_id: uuid.UUID | None = None,
+    ) -> int:
+        """Atomically increment courses.chapter_structure_version while holding course lock."""
+        assert_course_chapter_lock_held(self.session, course_id)
+        conditions = [Course.id == course_id]
+        if user_id is not None:
+            conditions.append(Course.user_id == user_id)
+        stmt = (
+            update(Course)
+            .where(*conditions)
+            .values(
+                chapter_structure_version=Course.chapter_structure_version + 1,
+                updated_at=datetime.now(UTC),
+            )
+            .returning(Course.chapter_structure_version)
+        )
+        res = await self.session.execute(
+            stmt,
+            execution_options={"populate_existing": True},
+        )
+        new_version = res.scalar_one_or_none()
+        await self.session.flush()
+        return int(new_version or 0)
 
 
 def get_course_repo(
