@@ -37,13 +37,7 @@ from app.core.interfaces import (
     UsageLoggerProtocol,
 )
 from app.core.prompts import AI_JSON_FORMAT_INSTRUCTIONS
-from app.repositories.chapter_repo import (
-    ChapterRepository,
-    get_chapter_repo,
-)
-from app.repositories.chapter_repo import (
-    supports_repo_method as _has_summary_repo_async,
-)
+from app.repositories.chapter_repo import ChapterRepository, get_chapter_repo
 from app.repositories.chunk_repo import DocumentChunkRepository, get_chunk_repo
 from app.repositories.clo_repo import CLORepository, get_clo_repo
 from app.repositories.course_repo import CourseRepository, get_course_repo
@@ -102,6 +96,10 @@ class NoEmbeddedDocumentsError(CourseSummaryError):
 
 class CourseSummaryLockConflictError(CourseSummaryError):
     """Raised when another summary generation is already running for this user's course."""
+
+
+class CourseSummaryConflictError(CourseSummaryError):
+    """Raised when a stale course summary write is rejected by CAS (409 Conflict)."""
 
 
 class CourseSummaryEditedConflictError(CourseSummaryError):
@@ -536,9 +534,7 @@ class CourseSummaryService:
 
         budget = get_feature_token_budget("course_summary")
         claimed_seq: int | None = None
-        if not preserve_existing_outline and _has_summary_repo_async(
-            self.summary_repo, "claim_generation_seq", CourseSummaryRepository
-        ):
+        if not preserve_existing_outline:
             claimed_seq = await self.summary_repo.claim_generation_seq(
                 course_id=course_id,
                 user_id=user_id,
@@ -658,70 +654,38 @@ class CourseSummaryService:
                 )
 
         summary: Any | None = None
-        cas_superseded = False
         if not preserve_existing_outline:
-            if _has_summary_repo_async(
-                self.summary_repo, "upsert_summary_cas", CourseSummaryRepository
-            ):
-                summary = await self.summary_repo.upsert_summary_cas(
-                    course_id=course_id,
-                    user_id=user_id,
-                    overview=overview_text,
-                    chapters=chapters_data,
-                    key_concepts=concepts_data,
-                    source_document_ids=source_doc_ids,
-                    model_name=resolved_model,
-                    start_structure_version=start_structure_version,
-                    expected_generation_seq=claimed_seq,
-                    status="completed",
-                    is_edited=False,
-                    clo_ids=target_clo_ids,
-                    summary_scope_mode=clean_scope,
-                )
-                if summary is None:
-                    cas_superseded = True
-            else:
-                summary = await self.summary_repo.upsert_summary(
-                    course_id=course_id,
-                    user_id=user_id,
-                    overview=overview_text,
-                    chapters=chapters_data,
-                    key_concepts=concepts_data,
-                    source_document_ids=source_doc_ids,
-                    model_name=resolved_model,
-                    status="completed",
-                    is_edited=False,
-                    clo_ids=target_clo_ids,
-                    summary_scope_mode=clean_scope,
-                )
-
-        if cas_superseded:
-            logger.warning(
-                "Skipping stale course summary persistence for course %s (start_v=%s, claimed_seq=%s).",
-                course_id,
-                start_structure_version,
-                claimed_seq,
-            )
-            latest_summary = await self.summary_repo.get_by_course_id(
+            summary = await self.summary_repo.upsert_summary_cas(
                 course_id=course_id,
                 user_id=user_id,
+                overview=overview_text,
+                chapters=chapters_data,
+                key_concepts=concepts_data,
+                source_document_ids=source_doc_ids,
+                model_name=resolved_model,
+                start_structure_version=start_structure_version,
+                expected_generation_seq=claimed_seq,
+                status="completed",
+                is_edited=False,
+                clo_ids=target_clo_ids,
+                summary_scope_mode=clean_scope,
             )
-            latest_course = await self.course_repo.get_by_id(course_id=course_id, user_id=user_id)
-            latest_version = int(
-                getattr(latest_course or course, "chapter_structure_version", start_structure_version)
-                or 0
-            )
-            if latest_summary is not None:
-                return CourseSummaryDTO.from_orm(
-                    latest_summary,
-                    course_structure_version=latest_version,
+            if summary is None:
+                logger.warning(
+                    "Rejecting stale course summary persistence for course %s (start_v=%s, claimed_seq=%s).",
+                    course_id,
+                    start_structure_version,
+                    claimed_seq,
+                )
+                raise CourseSummaryConflictError(
+                    "Tổng quan môn học đã được cập nhật bởi thao tác khác trong lúc đang tổng hợp. "
+                    "Vui lòng tải lại trang để xem bản mới nhất."
                 )
 
         # Sync chapters ONLY for document_outline when course_chapters has no chapters yet,
         # and NEVER overwrite manually edited chapters (YC 1 / QĐ #8 Phương án A)!
         if (
-            not cas_superseded
-            and self.chapter_repo is not None
+            self.chapter_repo is not None
             and clean_scope == "document_outline"
             and not existing_chapters
         ):
@@ -850,6 +814,7 @@ __all__ = [
     "ChapterItem",
     "ConceptItem",
     "CourseNotFoundError",
+    "CourseSummaryConflictError",
     "CourseSummaryEditedConflictError",
     "CourseSummaryError",
     "CourseSummaryGroundingError",

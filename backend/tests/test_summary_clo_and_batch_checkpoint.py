@@ -82,6 +82,10 @@ class _FakeChapter:
     is_edited: bool = False
     clo_ids: list[str] = field(default_factory=list)
     summary_scope_mode: str = "chapter_current"
+    generating_started_at: datetime | None = None
+    content_version: int = 0
+    summary_based_on_version: int | None = None
+    summary_generation_seq: int = 0
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
@@ -146,12 +150,37 @@ async def test_chapter_inline_edit_and_409_overwrite_guard() -> None:
     course = SimpleNamespace(id=course_id, user_id=user_id, name="AI Cơ bản", has_syllabus=False, syllabus_clos=[])
 
     class _Repo:
+        session = None
+
+        async def acquire_course_lock(self, course_id, *, lock_timeout_ms=None):
+            return None
+
         async def get_by_course_and_id(self, course_id, chapter_id, user_id):
             return ch if chapter_id == ch.id else None
+
         async def update(self, target, **kwargs):
             for k, v in kwargs.items():
                 setattr(target, k, v)
             return target
+
+        async def restore_status_on_abort(
+            self, *, course_id, chapter_id, user_id, previous_status, expected_generation_seq=None
+        ):
+            if ch.summary_generation_seq == expected_generation_seq:
+                ch.status = previous_status
+                ch.generating_started_at = None
+                return True
+            return False
+
+        async def update_summary_cas(
+            self, *, course_id, chapter_id, user_id, expected_generation_seq, start_content_version, **kwargs
+        ):
+            ch.summary_based_on_version = start_content_version
+            ch.generating_started_at = None
+            ch.is_edited = False
+            for k, v in kwargs.items():
+                setattr(ch, k, v)
+            return ch
 
     course_repo = MagicMock()
     course_repo.get_by_id_and_user = AsyncMock(return_value=course)
@@ -234,6 +263,8 @@ async def test_chapter_cluster_reuses_edited_summaries_without_raw_pdf_reads_and
     )
     summary_repo = MagicMock()
     summary_repo.get_by_course_id = AsyncMock(return_value=None)
+    summary_repo.claim_generation_seq = AsyncMock(return_value=1)
+    summary_repo.upsert_summary_cas = AsyncMock(return_value=saved_summary)
     summary_repo.upsert_summary = AsyncMock(return_value=saved_summary)
 
     captured_prompt: dict[str, str] = {}
@@ -475,6 +506,8 @@ async def test_course_summary_grounding_gate_retries_and_blocks_hallucination() 
     chapter_repo.upsert_chapter = AsyncMock()
     summary_repo = MagicMock()
     summary_repo.get_by_course_id = AsyncMock(return_value=None)
+    summary_repo.claim_generation_seq = AsyncMock(return_value=1)
+    summary_repo.upsert_summary_cas = AsyncMock()
     summary_repo.upsert_summary = AsyncMock()
     usage_logger = MagicMock()
     usage_logger.log_ai_call = AsyncMock()
@@ -536,6 +569,7 @@ async def test_course_summary_grounding_gate_retries_and_blocks_hallucination() 
     assert "TUYỆT ĐỐI KHÔNG dùng kiến thức bên ngoài" in prompts_seen[0]
     assert "CẢNH BÁO KIỂM ĐỊNH ĐỘ BÁM SÁT" in prompts_seen[1]
     summary_repo.upsert_summary.assert_not_awaited()
+    summary_repo.upsert_summary_cas.assert_not_awaited()
     chapter_repo.upsert_chapter.assert_not_awaited()
 
 
@@ -569,6 +603,11 @@ async def test_chapter_summarize_blocks_unbounded_sibling_preserves_title_and_ga
     )
 
     class _ChapterRepo:
+        session = None
+
+        async def acquire_course_lock(self, course_id, *, lock_timeout_ms=None):
+            return None
+
         async def get_by_course_and_id(self, course_id, chapter_id, user_id):
             return real_ch if chapter_id == real_ch.id else (phantom_ch if chapter_id == phantom_ch.id else None)
 
@@ -576,6 +615,27 @@ async def test_chapter_summarize_blocks_unbounded_sibling_preserves_title_and_ga
             return [real_ch, phantom_ch]
 
         async def update(self, target, **kwargs):
+            for k, v in kwargs.items():
+                setattr(target, k, v)
+            return target
+
+        async def restore_status_on_abort(
+            self, *, course_id, chapter_id, user_id, previous_status, expected_generation_seq=None
+        ):
+            target = real_ch if chapter_id == real_ch.id else phantom_ch
+            if target.summary_generation_seq == expected_generation_seq:
+                target.status = previous_status
+                target.generating_started_at = None
+                return True
+            return False
+
+        async def update_summary_cas(
+            self, *, course_id, chapter_id, user_id, expected_generation_seq, start_content_version, **kwargs
+        ):
+            target = real_ch if chapter_id == real_ch.id else phantom_ch
+            target.summary_based_on_version = start_content_version
+            target.generating_started_at = None
+            target.is_edited = False
             for k, v in kwargs.items():
                 setattr(target, k, v)
             return target

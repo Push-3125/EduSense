@@ -33,6 +33,7 @@ from app.services.chapter_service import (
     CHAPTER_GENERATING_STALE_SECONDS,
     CHAPTER_SUMMARY_LLM_TIMEOUT_SECONDS,
     ChapterService,
+    ChapterSummaryConflictError,
     GeneratedChapterContent,
     _is_chapter_summary_stale,
     get_chapter_service,
@@ -41,6 +42,7 @@ from app.services.course_summary_service import (
     COURSE_SUMMARY_LLM_TIMEOUT_SECONDS,
     ChapterItem,
     ConceptItem,
+    CourseSummaryConflictError,
     CourseSummaryService,
     GeneratedCourseSummary,
 )
@@ -78,8 +80,8 @@ def _make_user_dto(user_id: uuid.UUID | None = None) -> UserDTO:
 
 
 def test_llm_timeout_budgets_strictly_below_stale_and_redis_lock_ttls() -> None:
-    """Timeout including internal retries must finish strictly before stale lock recovery."""
-    assert 0 < CHAPTER_SUMMARY_LLM_TIMEOUT_SECONDS < CHAPTER_GENERATING_STALE_SECONDS
+    """Timeout including internal retries must finish strictly before Azure TCP idle (240s) and stale recovery."""
+    assert 0 < CHAPTER_SUMMARY_LLM_TIMEOUT_SECONDS <= 210.0 < 240.0 < CHAPTER_GENERATING_STALE_SECONDS
     assert 0 < COURSE_SUMMARY_LLM_TIMEOUT_SECONDS < 180
 
 
@@ -183,6 +185,18 @@ async def test_summarize_chapter_timeout_passes_ownership_seq_and_router_returns
         resp = await client.post(f"/api/v1/courses/{course_id}/chapters/{chapter_id}/summarize")
     assert resp.status_code == 504
 
+    # Router maps ChapterSummaryConflictError (CAS rejection) to HTTP 409
+    async def _cas_conflict(**_kwargs: Any) -> Any:
+        raise ChapterSummaryConflictError("stale cas")
+
+    svc.summarize_chapter = _cas_conflict  # type: ignore[method-assign]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        resp_409 = await client.post(f"/api/v1/courses/{course_id}/chapters/{chapter_id}/summarize")
+    assert resp_409.status_code == 409
+
 
 @pytest.mark.asyncio
 async def test_manual_edits_and_staleness_helpers() -> None:
@@ -263,6 +277,65 @@ async def test_manual_edits_and_staleness_helpers() -> None:
     assert chapter.generating_started_at is None
     assert dto.summary_based_on_version == 4
     assert dto.is_summary_stale is False
+
+    # Editing title-only while chapter is stuck in 'generating' clears lock & restores non-generating status
+    gen_chapter_empty = SimpleNamespace(
+        id=chapter_id,
+        course_id=course_id,
+        user_id=user_id,
+        chapter_index=2,
+        title="Stuck Generating Title",
+        short_description="",
+        detailed_summary="",
+        key_topics=[],
+        key_concepts=[],
+        source_document_id=None,
+        start_page=None,
+        end_page=None,
+        start_chunk_index=None,
+        end_chunk_index=None,
+        source_mode="lecture_1to1",
+        status="generating",
+        generating_started_at=now,
+        content_version=1,
+        summary_based_on_version=None,
+        summary_generation_seq=5,
+        created_at=now,
+        updated_at=now,
+        is_edited=False,
+        clo_ids=[],
+        summary_scope_mode="chapter_current",
+    )
+    chapter_repo.get_by_course_and_id = AsyncMock(return_value=gen_chapter_empty)
+    dto_title_only = await svc.edit_chapter_summary(
+        user_id=user_id,
+        course_id=course_id,
+        chapter_id=chapter_id,
+        title="Edited Title Only",
+    )
+    assert gen_chapter_empty.status == "pending"
+    assert gen_chapter_empty.generating_started_at is None
+    assert gen_chapter_empty.summary_generation_seq == 6
+    assert dto_title_only.status == "pending"
+
+    gen_chapter_ready = SimpleNamespace(
+        **{
+            **gen_chapter_empty.__dict__,
+            "status": "generating",
+            "detailed_summary": "Existing",
+            "generating_started_at": now,
+        }
+    )
+    chapter_repo.get_by_course_and_id = AsyncMock(return_value=gen_chapter_ready)
+    dto_title_ready = await svc.edit_chapter_summary(
+        user_id=user_id,
+        course_id=course_id,
+        chapter_id=chapter_id,
+        title="Edited Title With Existing Summary",
+    )
+    assert gen_chapter_ready.status == "ready"
+    assert gen_chapter_ready.generating_started_at is None
+    assert dto_title_ready.status == "ready"
 
     # CourseSummaryRepository.update_summary also increments summary_generation_seq
     fake_session = MagicMock()
@@ -489,9 +562,15 @@ async def test_postgres_chapter_cas_ownership_token_and_stale_takeover_isolation
         assert dto_b.is_summary_stale is False
 
         release_a.set()
-        dto_a = await task_a
-        # A returns authoritative B result without overwriting DB
-        assert dto_a.detailed_summary == "Summary takeover_B"
+        with pytest.raises(ChapterSummaryConflictError):
+            await task_a
+
+        async with session_factory() as s_verify_b:
+            row_b = await ChapterRepository(s_verify_b).get_by_course_and_id(
+                course_id=course_id, chapter_id=ch_id, user_id=user_id
+            )
+            assert row_b is not None
+            assert row_b.detailed_summary == "Summary takeover_B"
 
         # 6. User re-summarizes at unchanged content_version (==): must succeed!
         dto_rerun = await _run_svc_call("rerun_same_version", wait_events=False)
@@ -625,21 +704,25 @@ async def test_postgres_explicit_version_increments_and_course_summary_cas(
             assert c1.chapter_structure_version == 1
             assert ch1.content_version == 1
 
-            # Plain chapter metadata update MUST NOT trigger spurious content_version increment (Spec §6.4)
+            # Structural chapter update (title) bumps chapter_structure_version, NOT content_version;
+            # Non-structural update (status) bumps NEITHER counter (Spec §6.4 + centralized repo bumps).
             await ChapterRepository(s_chk1).acquire_course_lock(course_id, lock_timeout_ms=3000)
             ch1_locked = await ChapterRepository(s_chk1).get_by_course_and_id(
                 course_id=course_id, chapter_id=ch1_id, user_id=user_id
             )
             assert ch1_locked is not None
             await ChapterRepository(s_chk1).update(ch1_locked, title="Renamed Title")
+            await ChapterRepository(s_chk1).update(ch1_locked, status="pending")
             await s_chk1.commit()
+            c_after_rename = await CourseRepository(s_chk1).get_by_id(course_id=course_id, user_id=user_id)
             ch1_after_meta = await ChapterRepository(s_chk1).get_by_course_and_id(
                 course_id=course_id, chapter_id=ch1_id, user_id=user_id
             )
-            assert ch1_after_meta is not None
+            assert c_after_rename is not None and ch1_after_meta is not None
+            assert c_after_rename.chapter_structure_version == 2
             assert ch1_after_meta.content_version == 1
 
-        # 2. Generate Course Summary at v=1 -> is_overview_stale == False
+        # 2. Generate Course Summary at v=2 -> is_overview_stale == False
         fake_llm = MagicMock()
         fake_llm.model = "deepseek-flash"
 
@@ -676,11 +759,11 @@ async def test_postgres_explicit_version_increments_and_course_summary_cas(
             dto_v1 = await cs_svc1.generate_or_update_summary(
                 user_id=user_id, course_id=course_id, force_refresh=True
             )
-            assert dto_v1.based_on_structure_version == 1
+            assert dto_v1.based_on_structure_version == 2
             assert dto_v1.is_overview_stale is False
             assert dto_v1.summary_generation_seq == 1
 
-        # 3. Ingest doc2 -> bumps chapter_structure_version to 2 -> GET summary shows is_overview_stale=True
+        # 3. Ingest doc2 -> bumps chapter_structure_version to 3 -> GET summary shows is_overview_stale=True
         async with session_factory() as s2:
             doc2 = await DocumentRepository(s2).get_by_id_and_user(document_id=doc2_id, user_id=user_id)
             assert doc2 is not None
@@ -709,10 +792,10 @@ async def test_postgres_explicit_version_increments_and_course_summary_cas(
                 user_id=user_id, course_id=course_id
             )
             assert got_dto is not None
-            assert got_dto.based_on_structure_version == 1
+            assert got_dto.based_on_structure_version == 2
             assert got_dto.is_overview_stale is True
 
-        # 4. Stale CourseSummary job at v=1, seq=1 rejected when v=2 finishes first; then == rerun at v=2 succeeds
+        # 4. Stale CourseSummary job at v=2, seq=1 rejected when v=3 finishes first; then == rerun at v=3 succeeds
         async with session_factory() as s_sum2:
             sum_repo2 = CourseSummaryRepository(s_sum2)
             new_seq = await sum_repo2.claim_generation_seq(course_id=course_id, user_id=user_id)
@@ -725,27 +808,27 @@ async def test_postgres_explicit_version_increments_and_course_summary_cas(
                 key_concepts=[],
                 source_document_ids=[doc1_id],
                 model_name="deepseek-flash",
-                start_structure_version=1,
+                start_structure_version=2,
                 expected_generation_seq=1,
             )
             assert stale_write is None
 
-            fresh_v2 = await sum_repo2.upsert_summary_cas(
+            fresh_v3 = await sum_repo2.upsert_summary_cas(
                 course_id=course_id,
                 user_id=user_id,
-                overview="Fresh v2",
+                overview="Fresh v3",
                 chapters=[],
                 key_concepts=[],
                 source_document_ids=[doc1_id, doc2_id],
                 model_name="deepseek-flash",
-                start_structure_version=2,
+                start_structure_version=3,
                 expected_generation_seq=2,
             )
-            assert fresh_v2 is not None
-            assert fresh_v2.based_on_structure_version == 2
+            assert fresh_v3 is not None
+            assert fresh_v3.based_on_structure_version == 3
             await s_sum2.commit()
 
-        # Re-summarize at same v=2 (==) succeeds via service
+        # Re-summarize at same v=3 (==) succeeds via service
         async with session_factory() as s_sum_eq:
             cs_svc_eq = CourseSummaryService(
                 course_repo=CourseRepository(s_sum_eq),
@@ -762,9 +845,31 @@ async def test_postgres_explicit_version_increments_and_course_summary_cas(
             dto_eq = await cs_svc_eq.generate_or_update_summary(
                 user_id=user_id, course_id=course_id, force_refresh=True
             )
-            assert dto_eq.based_on_structure_version == 2
+            assert dto_eq.based_on_structure_version == 3
             assert dto_eq.summary_generation_seq == 3
             assert dto_eq.is_overview_stale is False
+
+            # CourseSummaryConflictError raised if CAS write returns None
+            mock_sum_repo = MagicMock()
+            mock_sum_repo.claim_generation_seq = AsyncMock(return_value=99)
+            mock_sum_repo.upsert_summary_cas = AsyncMock(return_value=None)
+            mock_sum_repo.get_by_course_id = AsyncMock(return_value=fresh_v3)
+            cs_svc_conflict = CourseSummaryService(
+                course_repo=CourseRepository(s_sum_eq),
+                document_repo=DocumentRepository(s_sum_eq),
+                chunk_repo=DocumentChunkRepository(s_sum_eq),
+                summary_repo=mock_sum_repo,
+                gemini_adapter=fake_llm,
+                usage_logger=fake_usage,
+                quota_service=fake_quota,
+                sanitizer=PromptSanitizer(),
+                chapter_repo=ChapterRepository(s_sum_eq),
+                redis_client=None,
+            )
+            with pytest.raises(CourseSummaryConflictError):
+                await cs_svc_conflict.generate_or_update_summary(
+                    user_id=user_id, course_id=course_id, force_refresh=True
+                )
 
         # 5. delete_document bumps chapter_structure_version and affected chapter content_version
         mock_storage = MagicMock()
@@ -785,7 +890,7 @@ async def test_postgres_explicit_version_increments_and_course_summary_cas(
                 course_id=course_id, chapter_id=ch1_id, user_id=user_id
             )
             assert c_after_del is not None and ch1_after_del is not None
-            assert c_after_del.chapter_structure_version == 3
+            assert c_after_del.chapter_structure_version == 4
             assert ch1_after_del.content_version == 2
     finally:
         async with engine.begin() as conn:

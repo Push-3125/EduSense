@@ -273,6 +273,26 @@ async def test_summarize_chapter_locks_only_during_final_db_write_outside_llm(
     chapter_repo.session = SimpleNamespace(commit=_commit)
     chapter_repo.acquire_course_lock = AsyncMock(side_effect=_lock)
     chapter_repo.update = AsyncMock(side_effect=_update)
+    chapter_repo.restore_status_on_abort = AsyncMock(return_value=True)
+
+    async def _update_cas(
+        *,
+        course_id: uuid.UUID,
+        chapter_id: uuid.UUID,
+        user_id: uuid.UUID,
+        expected_generation_seq: int,
+        start_content_version: int,
+        **updates: Any,
+    ) -> Any:
+        return await _update(
+            chapter,
+            **updates,
+            generating_started_at=None,
+            is_edited=False,
+            summary_based_on_version=start_content_version,
+        )
+
+    chapter_repo.update_summary_cas = AsyncMock(side_effect=_update_cas)
 
     svc = ChapterService(
         course_repo=course_repo,
@@ -605,10 +625,14 @@ async def test_delete_document_acquires_lock_commits_db_then_deletes_minio() -> 
         events.append("acquire_lock")
 
     chapter_repo.acquire_course_lock = AsyncMock(side_effect=_lock)
+    chapter_repo.list_by_source_document = AsyncMock(return_value=[])
+    chapter_repo.increment_content_version = AsyncMock(return_value=0)
+    course_repo = MagicMock()
+    course_repo.increment_chapter_structure_version = AsyncMock(return_value=1)
 
     svc = DocumentService(
         document_repo=doc_repo,
-        course_repo=MagicMock(),
+        course_repo=course_repo,
         storage_client=storage_client,
         chapter_repo=chapter_repo,
     )
@@ -1111,6 +1135,26 @@ async def test_summarize_chapter_rejects_fresh_generating_and_recovers_stale_gen
         return ch
 
     chapter_repo.update = AsyncMock(side_effect=_update)
+    chapter_repo.restore_status_on_abort = AsyncMock(return_value=True)
+
+    async def _update_stale_cas(
+        *,
+        course_id: uuid.UUID,
+        chapter_id: uuid.UUID,
+        user_id: uuid.UUID,
+        expected_generation_seq: int,
+        start_content_version: int,
+        **updates: Any,
+    ) -> Any:
+        return await _update(
+            fresh_gen_chapter,
+            **updates,
+            generating_started_at=None,
+            is_edited=False,
+            summary_based_on_version=start_content_version,
+        )
+
+    chapter_repo.update_summary_cas = AsyncMock(side_effect=_update_stale_cas)
     svc = ChapterService(course_repo=course_repo, chapter_repo=chapter_repo, chunk_repo=chunk_repo)
     monkeypatch.setattr(svc, "_sync_course_summary_chapters", AsyncMock())
 
@@ -1184,6 +1228,8 @@ async def test_summarize_chapter_and_auto_map_handle_post_llm_deleted_chapters(
         return ch
 
     chapter_repo.update = AsyncMock(side_effect=_update)
+    chapter_repo.restore_status_on_abort = AsyncMock(return_value=True)
+    chapter_repo.update_summary_cas = AsyncMock(return_value=None)
 
     svc = ChapterService(course_repo=course_repo, chapter_repo=chapter_repo, chunk_repo=chunk_repo)
 

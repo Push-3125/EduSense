@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
 import os
 import uuid
@@ -11,37 +10,54 @@ from typing import Annotated, Any
 
 from fastapi import Depends
 from sqlalchemy import delete, event, func, select, text, update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.errors import ChapterLockRequiredError, ChapterLockTimeoutError
 from app.models.chapter import CourseChapter
+from app.models.course import Course
 
 logger = logging.getLogger("edusense.repositories.chapter")
 
+
+def sync_identity_map_version(
+    session: AsyncSession,
+    model_cls: type[Any],
+    target_versions: dict[uuid.UUID, int],
+    attr_name: str,
+) -> None:
+    """Update cached non-expired identity_map instances without triggering lazy expired-attribute loads."""
+    if not target_versions:
+        return
+    for obj in list(session.identity_map.values()):
+        if not isinstance(obj, model_cls):
+            continue
+        state = sa_inspect(obj)
+        pk = state.identity[0] if state.identity and len(state.identity) == 1 else None
+        if pk is None or pk not in target_versions:
+            continue
+        if attr_name not in state.expired_attributes:
+            set_committed_value(obj, attr_name, target_versions[pk])
+
 CHAPTER_LOCK_NAMESPACE = 64001
 CHAPTER_LOCK_SESSION_INFO_KEY = "chapter_lock_course_ids"
-
-
-def supports_repo_method(
-    repo: Any,
-    name: str,
-    base_cls: type[Any] | None = None,
-) -> bool:
-    """Return True if an async repository extension method is safe to invoke on real repos or explicit stubs."""
-    if base_cls is not None and isinstance(repo, base_cls):
-        return getattr(repo, "session", None) is not None and inspect.iscoroutinefunction(
-            getattr(repo, name, None)
-        )
-    repo_dict = getattr(repo, "__dict__", {})
-    if type(repo).__module__ == "unittest.mock":
-        return name in repo_dict and inspect.iscoroutinefunction(repo_dict[name])
-    return inspect.iscoroutinefunction(getattr(repo, name, None))
+STRUCTURAL_CHAPTER_FIELDS: frozenset[str] = frozenset(
+    {
+        "source_document_id",
+        "chapter_index",
+        "title",
+        "short_description",
+        "key_topics",
+        "source_mode",
+    }
+)
 
 
 @event.listens_for(Session, "after_transaction_end")
@@ -205,13 +221,37 @@ class ChapterRepository:
                 content_version=CourseChapter.content_version + 1,
                 updated_at=datetime.now(UTC),
             )
+            .returning(CourseChapter.id, CourseChapter.content_version)
         )
         res = await self.session.execute(stmt)
+        bumped_rows = list(res.all())
         await self.session.flush()
-        expire_all = getattr(self.session, "expire_all", None)
-        if callable(expire_all):
-            expire_all()
-        return int(getattr(res, "rowcount", 0) or 0)
+        if bumped_rows:
+            bumped_map = {row[0]: int(row[1]) for row in bumped_rows}
+            sync_identity_map_version(self.session, CourseChapter, bumped_map, "content_version")
+        return len(bumped_rows)
+
+    async def _bump_course_structure_version(self, course_id: uuid.UUID) -> None:
+        """Explicitly increment courses.chapter_structure_version inside held course lock."""
+        stmt = (
+            update(Course)
+            .where(Course.id == course_id)
+            .values(
+                chapter_structure_version=Course.chapter_structure_version + 1,
+                updated_at=datetime.now(UTC),
+            )
+            .returning(Course.chapter_structure_version)
+        )
+        res = await self.session.execute(stmt)
+        new_version = res.scalar_one_or_none()
+        await self.session.flush()
+        if new_version is not None:
+            sync_identity_map_version(
+                self.session,
+                Course,
+                {course_id: int(new_version)},
+                "chapter_structure_version",
+            )
 
     async def update_summary_cas(
         self,
@@ -316,6 +356,7 @@ class ChapterRepository:
         )
         self.session.add(chapter)
         await self.session.flush()
+        await self._bump_course_structure_version(course_id)
         return chapter
 
     async def upsert_chapter(
@@ -396,7 +437,9 @@ class ChapterRepository:
             execution_options={"populate_existing": True},
         )
         await self.session.flush()
-        return result.scalar_one()
+        chapter = result.scalar_one()
+        await self._bump_course_structure_version(course_id)
+        return chapter
 
     async def get_by_id(
         self,
@@ -515,18 +558,25 @@ class ChapterRepository:
             "clo_ids",
             "summary_scope_mode",
         }
+        structural_changed = False
         for key, value in kwargs.items():
             if key in allowed_fields:
+                if key in STRUCTURAL_CHAPTER_FIELDS and getattr(chapter, key, None) != value:
+                    structural_changed = True
                 setattr(chapter, key, value)
         chapter.updated_at = datetime.now(UTC)
         await self.session.flush()
+        if structural_changed:
+            await self._bump_course_structure_version(chapter.course_id)
         return chapter
 
     async def delete(self, chapter: CourseChapter) -> None:
         """Delete a course chapter record."""
-        self._assert_lock_held(getattr(chapter, "course_id", None))
+        course_id = chapter.course_id
+        self._assert_lock_held(course_id)
         await self.session.delete(chapter)
         await self.session.flush()
+        await self._bump_course_structure_version(course_id)
 
     async def delete_by_source_document(
         self,
@@ -536,6 +586,20 @@ class ChapterRepository:
     ) -> int:
         """Delete all chapters created from a specific source document."""
         self._assert_lock_held(course_id)
+        affected_courses: list[uuid.UUID] = []
+        if course_id is not None:
+            affected_courses = [course_id]
+        else:
+            course_stmt = (
+                select(CourseChapter.course_id)
+                .where(
+                    CourseChapter.source_document_id == source_document_id,
+                    CourseChapter.user_id == user_id,
+                )
+                .distinct()
+            )
+            affected_courses = list((await self.session.scalars(course_stmt)).all())
+
         stmt = delete(CourseChapter).where(
             CourseChapter.source_document_id == source_document_id,
             CourseChapter.user_id == user_id,
@@ -544,7 +608,11 @@ class ChapterRepository:
             stmt = stmt.where(CourseChapter.course_id == course_id)
         result = await self.session.execute(stmt)
         await self.session.flush()
-        return int(getattr(result, "rowcount", 0) or 0)
+        deleted_count = int(getattr(result, "rowcount", 0) or 0)
+        if deleted_count > 0:
+            for cid in affected_courses:
+                await self._bump_course_structure_version(cid)
+        return deleted_count
 
 
 def get_chapter_repo(
@@ -557,10 +625,10 @@ def get_chapter_repo(
 __all__ = [
     "CHAPTER_LOCK_NAMESPACE",
     "CHAPTER_LOCK_SESSION_INFO_KEY",
+    "STRUCTURAL_CHAPTER_FIELDS",
     "ChapterRepository",
     "CourseChapter",
     "assert_course_chapter_lock_held",
     "effective_origin_mode",
     "get_chapter_repo",
-    "supports_repo_method",
 ]

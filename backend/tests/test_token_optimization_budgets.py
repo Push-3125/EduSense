@@ -124,9 +124,12 @@ async def test_course_summary_prompt_respects_max_input_tokens_and_drops_markdow
         clo_ids=[], summary_scope_mode="document_outline", created_at=now_ts, updated_at=now_ts,
     )
     summary_repo = SimpleNamespace(
+        get_by_course_id=AsyncMock(return_value=None),
         get_by_course=AsyncMock(return_value=None),
         upsert_processing=AsyncMock(),
+        claim_generation_seq=AsyncMock(return_value=None),
         upsert_summary=AsyncMock(return_value=saved_dto),
+        upsert_summary_cas=AsyncMock(return_value=saved_dto),
     )
     quota_cm = MagicMock()
     quota_cm.__aenter__ = AsyncMock(return_value=None)

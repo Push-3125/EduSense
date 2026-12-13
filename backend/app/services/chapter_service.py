@@ -38,9 +38,6 @@ from app.repositories.chapter_repo import (
     effective_origin_mode,
     get_chapter_repo,
 )
-from app.repositories.chapter_repo import (
-    supports_repo_method as _has_async_repo_method,
-)
 from app.repositories.chunk_repo import (
     DocumentChunk,
     DocumentChunkRepository,
@@ -109,12 +106,16 @@ class ChapterGroundingError(ChapterServiceError):
 
 
 CHAPTER_GENERATING_STALE_SECONDS: int = 300
-CHAPTER_SUMMARY_LLM_TIMEOUT_SECONDS: float = 240.0
+CHAPTER_SUMMARY_LLM_TIMEOUT_SECONDS: float = 210.0
 DEFAULT_WORKER_LOCK_TIMEOUT_MS: int = 5_000
 
 
 class ChapterAlreadyGeneratingError(ChapterServiceError):
     """Raised when a chapter is already actively generating a summary."""
+
+
+class ChapterSummaryConflictError(ChapterServiceError):
+    """Raised when a stale summary write is rejected by CAS (409 Conflict)."""
 
 
 class ChapterEmptySourceError(ChapterServiceError):
@@ -241,16 +242,6 @@ def _is_chapter_summary_stale(ch: Any) -> bool:
     based_ver = getattr(ch, "summary_based_on_version", None)
     effective_based = -1 if based_ver is None else int(based_ver)
     return content_ver > effective_based
-
-
-def _supports_kwarg(fn: Any, kwarg: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return kwarg in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
 
 
 @dataclass
@@ -572,40 +563,13 @@ class ChapterService:
     ) -> None:
         """Best-effort conditional revert of 'generating' status only if owned by expected_generation_seq."""
         try:
-            restore_fn = getattr(self.chapter_repo, "restore_status_on_abort", None)
-            db_session = getattr(self.chapter_repo, "session", None)
-            if callable(restore_fn) and hasattr(db_session, "get_bind"):
-                restore_kwargs: dict[str, Any] = {
-                    "course_id": course_id,
-                    "chapter_id": chapter_id,
-                    "user_id": user_id,
-                    "previous_status": previous_status,
-                }
-                if (
-                    expected_generation_seq is not None
-                    and _supports_kwarg(restore_fn, "expected_generation_seq")
-                ):
-                    restore_kwargs["expected_generation_seq"] = expected_generation_seq
-                await restore_fn(**restore_kwargs)
-                return
-
-            await self._acquire_course_lock(course_id, lock_timeout_ms=3000)
-            revert_chapter = await self.chapter_repo.get_by_course_and_id(
-                course_id=course_id, chapter_id=chapter_id, user_id=user_id
+            await self.chapter_repo.restore_status_on_abort(
+                course_id=course_id,
+                chapter_id=chapter_id,
+                user_id=user_id,
+                previous_status=previous_status,
+                expected_generation_seq=expected_generation_seq,
             )
-            if revert_chapter is not None and getattr(revert_chapter, "status", None) == "generating":
-                if (
-                    expected_generation_seq is not None
-                    and getattr(revert_chapter, "summary_generation_seq", expected_generation_seq)
-                    != expected_generation_seq
-                ):
-                    return
-                await self.chapter_repo.update(
-                    revert_chapter,
-                    status=previous_status,
-                    generating_started_at=None,
-                )
-                await self._commit_if_session()
         except Exception:
             logger.exception(
                 "Failed to revert 'generating' status for chapter '%s' in course '%s'.",
@@ -625,7 +589,7 @@ class ChapterService:
         key_topics: list[str] | None = None,
         key_concepts: list[dict[str, Any]] | None = None,
     ) -> ChapterDetailDTO:
-        """Inline edit a chapter summary (YC 1), setting is_edited=True."""
+        """Inline edit a chapter summary (YC 1), clearing any active 'generating' state cleanly."""
         course = await self.course_repo.get_by_id_and_user(course_id=course_id, user_id=user_id)
         if not course:
             raise ChapterCourseNotFoundError(f"Course {course_id} not found.")
@@ -652,12 +616,17 @@ class ChapterService:
             updates["short_description"] = short_description.strip()
         if detailed_summary is not None:
             updates["detailed_summary"] = detailed_summary.strip()
-            if detailed_summary.strip():
-                updates["status"] = "ready"
         if key_topics is not None:
             updates["key_topics"] = [str(t).strip() for t in key_topics if str(t).strip()]
         if key_concepts is not None:
             updates["key_concepts"] = key_concepts
+
+        if detailed_summary is not None and detailed_summary.strip():
+            updates["status"] = "ready"
+        elif getattr(chapter, "status", None) == "generating":
+            updates["status"] = (
+                "ready" if (getattr(chapter, "detailed_summary", "") or "").strip() else "pending"
+            )
 
         updated = await self.chapter_repo.update(chapter, **updates)
         await self._sync_course_summary_chapters(
@@ -803,15 +772,12 @@ class ChapterService:
         start_content_version = int(getattr(locked_chapter, "content_version", 0) or 0)
         my_generation_seq = int(getattr(locked_chapter, "summary_generation_seq", 0) or 0) + 1
         now_started = datetime.now(UTC)
-        generating_updates: dict[str, Any] = {
-            "status": "generating",
-            "summary_generation_seq": my_generation_seq,
-        }
-        if _supports_kwarg(self.chapter_repo.update, "generating_started_at") or hasattr(
-            locked_chapter, "generating_started_at"
-        ):
-            generating_updates["generating_started_at"] = now_started
-        await self.chapter_repo.update(locked_chapter, **generating_updates)
+        await self.chapter_repo.update(
+            locked_chapter,
+            status="generating",
+            generating_started_at=now_started,
+            summary_generation_seq=my_generation_seq,
+        )
         await self._commit_if_session()
 
         try:
@@ -873,67 +839,35 @@ class ChapterService:
         concepts_payload = [c.model_dump() for c in (generated.key_concepts or [])]
         topics_payload = list(generated.key_topics or [])
 
-        if _has_async_repo_method(self.chapter_repo, "update_summary_cas", ChapterRepository):
-            cas_updated = await self.chapter_repo.update_summary_cas(
-                course_id=course_id,
-                chapter_id=chapter_id,
-                user_id=user_id,
-                expected_generation_seq=my_generation_seq,
-                start_content_version=start_content_version,
-                title=resolved_title,
-                short_description=generated.short_description,
-                detailed_summary=generated.detailed_summary,
-                key_topics=topics_payload,
-                key_concepts=concepts_payload,
-                status=status_val,
-                clo_ids=clo_ids_out,
-                summary_scope_mode="chapter_current",
+        cas_updated = await self.chapter_repo.update_summary_cas(
+            course_id=course_id,
+            chapter_id=chapter_id,
+            user_id=user_id,
+            expected_generation_seq=my_generation_seq,
+            start_content_version=start_content_version,
+            title=resolved_title,
+            short_description=generated.short_description,
+            detailed_summary=generated.detailed_summary,
+            key_topics=topics_payload,
+            key_concepts=concepts_payload,
+            status=status_val,
+            clo_ids=clo_ids_out,
+            summary_scope_mode="chapter_current",
+        )
+        if cas_updated is None:
+            logger.warning(
+                "Rejecting stale chapter summary persistence for '%s' in course '%s' "
+                "(seq=%s superseded or content_version=%s < newer summary).",
+                chapter_id,
+                course_id,
+                my_generation_seq,
+                start_content_version,
             )
-            if cas_updated is None:
-                logger.warning(
-                    "Skipping stale chapter summary persistence for '%s' in course '%s' "
-                    "(seq=%s superseded or content_version=%s < newer summary).",
-                    chapter_id,
-                    course_id,
-                    my_generation_seq,
-                    start_content_version,
-                )
-                latest_chapter = (
-                    await self.chapter_repo.get_by_course_and_id(
-                        course_id=course_id, chapter_id=chapter_id, user_id=user_id
-                    )
-                    or fresh_chapter
-                )
-                return self._to_detail_dto(fresh_course, latest_chapter)
-            updated = cas_updated
-        else:
-            current_seq = getattr(fresh_chapter, "summary_generation_seq", my_generation_seq)
-            current_based = getattr(fresh_chapter, "summary_based_on_version", None)
-            if (
-                current_seq != my_generation_seq
-                or (current_based is not None and int(current_based) > start_content_version)
-            ):
-                logger.warning(
-                    "Skipping stale chapter summary persistence for '%s' (seq=%s vs %s).",
-                    chapter_id,
-                    my_generation_seq,
-                    current_seq,
-                )
-                return self._to_detail_dto(fresh_course, fresh_chapter)
-            updated = await self.chapter_repo.update(
-                fresh_chapter,
-                title=resolved_title,
-                short_description=generated.short_description,
-                detailed_summary=generated.detailed_summary,
-                key_topics=topics_payload,
-                key_concepts=concepts_payload,
-                status=status_val,
-                generating_started_at=None,
-                is_edited=False,
-                clo_ids=clo_ids_out,
-                summary_scope_mode="chapter_current",
-                summary_based_on_version=start_content_version,
+            raise ChapterSummaryConflictError(
+                "Nội dung tóm tắt chương đã được cập nhật bởi thao tác khác trong lúc đang xử lý. "
+                "Vui lòng tải lại trang để xem bản mới nhất."
             )
+        updated = cas_updated
         await self._sync_course_summary_chapters(
             course=fresh_course, user_id=user_id, source_document_id=updated.source_document_id
         )
@@ -1149,25 +1083,16 @@ class ChapterService:
             "is_edited": bool(getattr(existing_ch, "is_edited", False)) if preserve_existing and existing_ch else False,
             "clo_ids": list(getattr(existing_ch, "clo_ids", None) or []) if preserve_existing and existing_ch else [],
             "summary_scope_mode": "chapter_current",
+            "origin_mode": "lecture_1to1",
         }
-        if _supports_kwarg(self.chapter_repo.upsert_chapter, "origin_mode"):
-            lecture_upsert_kwargs["origin_mode"] = "lecture_1to1"
         chapter = await self.chapter_repo.upsert_chapter(**lecture_upsert_kwargs)
 
         if self.chunk_repo is not None:
-            assign_lecture_kwargs: dict[str, Any] = {
-                "document_id": doc_id,
-                "chapter_id": chapter.id,
-            }
-            if _supports_kwarg(self.chunk_repo.assign_chapter_to_document_chunks, "course_id"):
-                assign_lecture_kwargs["course_id"] = course_id
-            await self.chunk_repo.assign_chapter_to_document_chunks(**assign_lecture_kwargs)
-
-        await self._increment_versions_after_chunk_change(
-            course_id=course_id,
-            user_id=doc_user_id,
-            chapter_ids=[chapter.id],
-        )
+            await self.chunk_repo.assign_chapter_to_document_chunks(
+                document_id=doc_id,
+                chapter_id=chapter.id,
+                course_id=course_id,
+            )
 
         return [chapter]
 
@@ -1217,13 +1142,11 @@ class ChapterService:
             target_indexes = [ch.chapter_index for ch in existing_doc_chapters]
         else:
             if existing_doc_chapters:
-                delete_kwargs: dict[str, Any] = {
-                    "source_document_id": doc_id,
-                    "user_id": doc_user_id,
-                }
-                if _supports_kwarg(self.chapter_repo.delete_by_source_document, "course_id"):
-                    delete_kwargs["course_id"] = course_id
-                await self.chapter_repo.delete_by_source_document(**delete_kwargs)
+                await self.chapter_repo.delete_by_source_document(
+                    source_document_id=doc_id,
+                    user_id=doc_user_id,
+                    course_id=course_id,
+                )
                 existing_by_idx = {}
             next_idx = await self.chapter_repo.get_next_chapter_index(
                 course_id=course_id,
@@ -1268,51 +1191,21 @@ class ChapterService:
                 "is_edited": bool(getattr(prev, "is_edited", False)) if preserve and prev else False,
                 "clo_ids": list(getattr(prev, "clo_ids", None) or []) if preserve and prev else [],
                 "summary_scope_mode": "chapter_current",
+                "origin_mode": "textbook_toc",
             }
-            if _supports_kwarg(self.chapter_repo.upsert_chapter, "origin_mode"):
-                textbook_upsert_kwargs["origin_mode"] = "textbook_toc"
             chapter = await self.chapter_repo.upsert_chapter(**textbook_upsert_kwargs)
 
             if self.chunk_repo is not None:
-                assign_tb_kwargs: dict[str, Any] = {
-                    "document_id": doc_id,
-                    "chapter_id": chapter.id,
-                    "start_chunk_index": entry.start_chunk_index,
-                    "end_chunk_index": entry.end_chunk_index,
-                }
-                if _supports_kwarg(self.chunk_repo.assign_chapter_to_document_chunks, "course_id"):
-                    assign_tb_kwargs["course_id"] = course_id
-                await self.chunk_repo.assign_chapter_to_document_chunks(**assign_tb_kwargs)
+                await self.chunk_repo.assign_chapter_to_document_chunks(
+                    document_id=doc_id,
+                    chapter_id=chapter.id,
+                    start_chunk_index=entry.start_chunk_index,
+                    end_chunk_index=entry.end_chunk_index,
+                    course_id=course_id,
+                )
             created.append(chapter)
 
-        if created or existing_doc_chapters:
-            await self._increment_versions_after_chunk_change(
-                course_id=course_id,
-                user_id=doc_user_id,
-                chapter_ids=[ch.id for ch in created],
-            )
-
         return created
-
-    async def _increment_versions_after_chunk_change(
-        self,
-        *,
-        course_id: uuid.UUID,
-        user_id: uuid.UUID,
-        chapter_ids: list[uuid.UUID],
-    ) -> None:
-        """Explicitly bump content_version and chapter_structure_version inside held course lock."""
-        if chapter_ids and _has_async_repo_method(
-            self.chapter_repo, "increment_content_version", ChapterRepository
-        ):
-            await self.chapter_repo.increment_content_version(chapter_ids, course_id=course_id)
-        if _has_async_repo_method(
-            self.course_repo, "increment_chapter_structure_version", CourseRepository
-        ):
-            await self.course_repo.increment_chapter_structure_version(
-                course_id=course_id,
-                user_id=user_id,
-            )
 
     async def _extract_textbook_toc(
         self,
@@ -1802,6 +1695,7 @@ __all__ = [
     "ChapterNotFoundError",
     "ChapterService",
     "ChapterServiceError",
+    "ChapterSummaryConflictError",
     "ChapterSummaryDTO",
     "CourseSyllabusMetadataDTO",
     "ExtractedCLOItem",

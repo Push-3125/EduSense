@@ -94,7 +94,8 @@ async def test_course_summary_preserves_existing_chapters_and_never_creates_phan
 
     summary_repo = AsyncMock()
     summary_repo.get_by_course_id.return_value = SimpleNamespace(id=uuid.uuid4())
-    summary_repo.upsert_summary.return_value = SimpleNamespace(
+    summary_repo.claim_generation_seq.return_value = 1
+    saved_mock_summary = SimpleNamespace(
         id=uuid.uuid4(),
         course_id=course_id,
         user_id=user_id,
@@ -107,6 +108,8 @@ async def test_course_summary_preserves_existing_chapters_and_never_creates_phan
         created_at=now,
         updated_at=now,
     )
+    summary_repo.upsert_summary.return_value = saved_mock_summary
+    summary_repo.upsert_summary_cas.return_value = saved_mock_summary
 
     chapter_repo = AsyncMock()
     chapter_repo.list_by_course.return_value = [
@@ -161,7 +164,7 @@ async def test_course_summary_preserves_existing_chapters_and_never_creates_phan
     )
 
     chapter_repo.upsert_chapter.assert_not_awaited()
-    saved_chapters = summary_repo.upsert_summary.await_args.kwargs["chapters"]
+    saved_chapters = summary_repo.upsert_summary_cas.await_args.kwargs["chapters"]
     assert [c["title"] for c in saved_chapters] == ["Real Ch 1", "Real Ch 2"]
 
 

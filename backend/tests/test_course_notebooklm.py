@@ -225,6 +225,8 @@ async def test_course_summary_reraises_quota_and_rate_limit_and_logs_adapter_mod
     mock_saved_summary.created_at = datetime.now(UTC)
     mock_saved_summary.updated_at = datetime.now(UTC)
     summary_repo.upsert_summary = AsyncMock(return_value=mock_saved_summary)
+    summary_repo.claim_generation_seq = AsyncMock(return_value=None)
+    summary_repo.upsert_summary_cas = AsyncMock(return_value=mock_saved_summary)
 
     quota_service = MagicMock()
     quota_service.reserve.return_value.__aenter__ = AsyncMock(return_value=AsyncMock())
@@ -268,7 +270,7 @@ async def test_course_summary_reraises_quota_and_rate_limit_and_logs_adapter_mod
         )
         dto = await service.generate_or_update_summary(user_id=user_id, course_id=course_id)
     assert dto.model_name == "gemini-3.8-flash"
-    assert summary_repo.upsert_summary.await_args.kwargs["model_name"] == "gemini-3.8-flash"
+    assert summary_repo.upsert_summary_cas.await_args.kwargs["model_name"] == "gemini-3.8-flash"
     assert usage_logger.log_ai_call.await_args.kwargs["model_name"] == "gemini-3.8-flash"
 
 

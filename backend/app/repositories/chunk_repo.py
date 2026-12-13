@@ -13,6 +13,7 @@ import math
 import re
 import unicodedata
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends
@@ -26,7 +27,11 @@ from sqlalchemy.orm import contains_eager, defer
 from app.core.config import settings
 from app.core.database import get_db
 from app.models.chunk import DocumentChunk
-from app.repositories.chapter_repo import CourseChapter, assert_course_chapter_lock_held  # noqa: F401
+from app.repositories.chapter_repo import (
+    CourseChapter,
+    assert_course_chapter_lock_held,  # noqa: F401
+    sync_identity_map_version,
+)
 from app.repositories.document_repo import Document
 
 logger = logging.getLogger("edusense.repositories.chunk")
@@ -347,9 +352,29 @@ class DocumentChunkRepository:
         end_chunk_index: int | None = None,
         course_id: uuid.UUID | None = None,
     ) -> int:
-        """Assign chapter_id to document chunks, optionally bounded by chunk_index range."""
+        """Assign chapter_id to document chunks and increment content_version on affected chapters."""
         if course_id is not None:
             assert_course_chapter_lock_held(self.session, course_id)
+
+        affected_chapter_ids: set[uuid.UUID] = {chapter_id}
+        if course_id is not None:
+            prev_stmt = (
+                select(DocumentChunk.chapter_id)
+                .where(
+                    DocumentChunk.document_id == document_id,
+                    DocumentChunk.chapter_id.is_not(None),
+                    DocumentChunk.chapter_id != chapter_id,
+                )
+                .distinct()
+            )
+            if start_chunk_index is not None:
+                prev_stmt = prev_stmt.where(DocumentChunk.chunk_index >= start_chunk_index)
+            if end_chunk_index is not None:
+                prev_stmt = prev_stmt.where(DocumentChunk.chunk_index <= end_chunk_index)
+            affected_chapter_ids.update(
+                cid for cid in (await self.session.scalars(prev_stmt)).all() if cid is not None
+            )
+
         stmt = (
             update(DocumentChunk)
             .where(DocumentChunk.document_id == document_id)
@@ -360,8 +385,24 @@ class DocumentChunkRepository:
         if end_chunk_index is not None:
             stmt = stmt.where(DocumentChunk.chunk_index <= end_chunk_index)
         result = await self.session.execute(stmt)
+        updated_count = int(getattr(result, "rowcount", 0) or 0)
+        if course_id is not None and updated_count > 0:
+            ver_res = await self.session.execute(
+                update(CourseChapter)
+                .where(
+                    CourseChapter.course_id == course_id,
+                    CourseChapter.id.in_(list(affected_chapter_ids)),
+                )
+                .values(
+                    content_version=CourseChapter.content_version + 1,
+                    updated_at=datetime.now(UTC),
+                )
+                .returning(CourseChapter.id, CourseChapter.content_version)
+            )
+            bumped_map = {row[0]: int(row[1]) for row in ver_res.all()}
+            sync_identity_map_version(self.session, CourseChapter, bumped_map, "content_version")
         await self.session.flush()
-        return int(getattr(result, "rowcount", 0) or 0)
+        return updated_count
 
     async def list_chapter_ids_by_document(self, document_id: uuid.UUID) -> list[uuid.UUID]:
         """List distinct non-null chapter_ids referenced by chunks of a document."""

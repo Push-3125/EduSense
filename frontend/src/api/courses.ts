@@ -86,7 +86,7 @@ export async function generateCourseSummary(
   return requestData<CourseSummaryData | null>(`/api/v1/courses/${course_id}/summary`, {
     method: 'POST',
     body: payload,
-    timeoutMs: 120000,
+    timeoutMs: 260000,
   });
 }
 
@@ -128,7 +128,7 @@ export async function summarizeCourseChapter(
     {
       method: 'POST',
       body: payload ?? { confirm_overwrite: false },
-      timeoutMs: 120000,
+      timeoutMs: 260000,
     }
   );
 }

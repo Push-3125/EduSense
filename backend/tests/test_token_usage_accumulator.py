@@ -231,24 +231,25 @@ async def test_course_summary_grounding_retry_logs_all_steps_and_deducts_quota(
     )
     summary_repo = MagicMock()
     summary_repo.get_by_course_id = AsyncMock(return_value=None)
-    summary_repo.upsert_summary = AsyncMock(
-        return_value=SimpleNamespace(
-            id=uuid.uuid4(),
-            course_id=cid,
-            user_id=uid,
-            overview="Overview",
-            chapters=[{"chapter_index": 1, "title": "Ch1", "description": "Desc", "key_topics": []}],
-            key_concepts=[],
-            status="completed",
-            model_name="deepseek-chat",
-            source_document_ids=[str(doc_id)],
-            created_at=now,
-            updated_at=now,
-            is_edited=False,
-            clo_ids=[],
-            summary_scope_mode="document_outline",
-        )
+    saved_acc_summary = SimpleNamespace(
+        id=uuid.uuid4(),
+        course_id=cid,
+        user_id=uid,
+        overview="Overview",
+        chapters=[{"chapter_index": 1, "title": "Ch1", "description": "Desc", "key_topics": []}],
+        key_concepts=[],
+        status="completed",
+        model_name="deepseek-chat",
+        source_document_ids=[str(doc_id)],
+        created_at=now,
+        updated_at=now,
+        is_edited=False,
+        clo_ids=[],
+        summary_scope_mode="document_outline",
     )
+    summary_repo.claim_generation_seq = AsyncMock(return_value=None)
+    summary_repo.upsert_summary = AsyncMock(return_value=saved_acc_summary)
+    summary_repo.upsert_summary_cas = AsyncMock(return_value=saved_acc_summary)
 
     call_idx = 0
 

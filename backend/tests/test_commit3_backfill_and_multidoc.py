@@ -153,6 +153,26 @@ async def test_summarize_chapter_primary_multidoc_fallback_empty_and_sync(
         return ch
 
     chapter_repo.update = AsyncMock(side_effect=_update)
+    chapter_repo.restore_status_on_abort = AsyncMock(return_value=True)
+
+    async def _update_cas(
+        *,
+        course_id: uuid.UUID,
+        chapter_id: uuid.UUID,
+        user_id: uuid.UUID,
+        expected_generation_seq: int,
+        start_content_version: int,
+        **updates: Any,
+    ) -> Any:
+        return await _update(
+            chapter,
+            **updates,
+            generating_started_at=None,
+            is_edited=False,
+            summary_based_on_version=start_content_version,
+        )
+
+    chapter_repo.update_summary_cas = AsyncMock(side_effect=_update_cas)
 
     summary_repo = MagicMock()
     existing_summary = SimpleNamespace(

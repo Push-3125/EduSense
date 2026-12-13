@@ -294,7 +294,9 @@ class FakeChunkRepository(DocumentChunkRepository):
         chapter_id: uuid.UUID,
         start_chunk_index: int | None = None,
         end_chunk_index: int | None = None,
+        course_id: uuid.UUID | None = None,
     ) -> int:
+        del course_id
         count = 0
         for c in self.chunks:
             if c.document_id != document_id:
@@ -440,7 +442,11 @@ class FakeChapterRepository:
         )
 
     async def delete_by_source_document(
-        self, source_document_id: uuid.UUID, user_id: uuid.UUID
+        self,
+        source_document_id: uuid.UUID,
+        user_id: uuid.UUID,
+        *,
+        course_id: uuid.UUID | None = None,
     ) -> int:
         to_delete = [
             cid
@@ -450,6 +456,63 @@ class FakeChapterRepository:
         for cid in to_delete:
             del self.chapters[cid]
         return len(to_delete)
+
+    async def restore_status_on_abort(
+        self,
+        *,
+        course_id: uuid.UUID,
+        chapter_id: uuid.UUID,
+        user_id: uuid.UUID,
+        previous_status: str,
+        expected_generation_seq: int | None = None,
+    ) -> bool:
+        ch = self.chapters.get(chapter_id)
+        if ch and ch.course_id == course_id and ch.user_id == user_id and ch.status == "generating":
+            if expected_generation_seq is not None and ch.summary_generation_seq != expected_generation_seq:
+                return False
+            ch.status = previous_status
+            ch.generating_started_at = None
+            return True
+        return False
+
+    async def update_summary_cas(
+        self,
+        *,
+        course_id: uuid.UUID,
+        chapter_id: uuid.UUID,
+        user_id: uuid.UUID,
+        expected_generation_seq: int,
+        start_content_version: int,
+        title: str,
+        short_description: str,
+        detailed_summary: str,
+        key_topics: list[Any],
+        key_concepts: list[Any],
+        status: str,
+        clo_ids: list[Any],
+        summary_scope_mode: str = "chapter_current",
+    ) -> CourseChapter | None:
+        ch = self.chapters.get(chapter_id)
+        if not ch or ch.course_id != course_id or ch.user_id != user_id:
+            return None
+        if int(getattr(ch, "summary_generation_seq", 0) or 0) != expected_generation_seq:
+            return None
+        based = getattr(ch, "summary_based_on_version", None)
+        if (-1 if based is None else int(based)) > start_content_version:
+            return None
+        ch.title = title[:500]
+        ch.short_description = short_description
+        ch.detailed_summary = detailed_summary
+        ch.key_topics = key_topics
+        ch.key_concepts = key_concepts
+        ch.status = status
+        ch.generating_started_at = None
+        ch.is_edited = False
+        ch.clo_ids = clo_ids
+        ch.summary_scope_mode = summary_scope_mode
+        ch.summary_based_on_version = start_content_version
+        ch.updated_at = datetime.now(UTC)
+        return ch
 
 
 class FakeCourseSummaryRepository(CourseSummaryRepository):
@@ -490,6 +553,58 @@ class FakeCourseSummaryRepository(CourseSummaryRepository):
             updated_at=now,
         )
         self.summaries[course_id] = summary
+        return summary
+
+    async def claim_generation_seq(
+        self,
+        course_id: uuid.UUID,
+        user_id: uuid.UUID,
+    ) -> int | None:
+        existing = self.summaries.get(course_id)
+        if existing and existing.user_id == user_id:
+            existing.summary_generation_seq = int(getattr(existing, "summary_generation_seq", 0) or 0) + 1
+            return existing.summary_generation_seq
+        return None
+
+    async def upsert_summary_cas(
+        self,
+        *,
+        course_id: uuid.UUID,
+        user_id: uuid.UUID,
+        overview: str,
+        chapters: list[dict[str, Any]],
+        key_concepts: list[dict[str, Any]],
+        source_document_ids: list[uuid.UUID],
+        model_name: str | None,
+        start_structure_version: int,
+        expected_generation_seq: int | None,
+        status: str = "completed",
+        is_edited: bool = False,
+        clo_ids: list[str] | None = None,
+        summary_scope_mode: str = "document_outline",
+    ) -> CourseSummary | None:
+        existing = self.summaries.get(course_id)
+        if existing and existing.user_id == user_id:
+            if expected_generation_seq is not None and existing.summary_generation_seq != expected_generation_seq:
+                return None
+            based = getattr(existing, "based_on_structure_version", None)
+            if (-1 if based is None else int(based)) > start_structure_version:
+                return None
+        summary = await self.upsert_summary(
+            course_id=course_id,
+            user_id=user_id,
+            overview=overview,
+            chapters=chapters,
+            key_concepts=key_concepts,
+            source_document_ids=source_document_ids,
+            model_name=model_name,
+            status=status,
+            is_edited=is_edited,
+            clo_ids=clo_ids,
+            summary_scope_mode=summary_scope_mode,
+        )
+        summary.based_on_structure_version = start_structure_version
+        summary.summary_generation_seq = expected_generation_seq or 1
         return summary
 
 

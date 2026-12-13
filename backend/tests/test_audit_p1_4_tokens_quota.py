@@ -270,6 +270,8 @@ async def test_p1_4_course_summary_refunds_daily_tokens_on_llm_error() -> None:
     summary_repo = MagicMock()
     summary_repo.get_by_course_id = AsyncMock(return_value=None)
     summary_repo.get_by_course = AsyncMock(return_value=None)
+    summary_repo.claim_generation_seq = AsyncMock(return_value=None)
+    summary_repo.upsert_summary_cas = AsyncMock(return_value=None)
 
     failing_llm = MagicMock()
     failing_llm.agenerate_structured = AsyncMock(side_effect=RuntimeError("LLM backend down"))

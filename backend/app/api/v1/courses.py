@@ -42,6 +42,7 @@ from app.services.chapter_service import (
     ChapterNotFoundError,
     ChapterService,
     ChapterServiceError,
+    ChapterSummaryConflictError,
     CourseSyllabusMetadataDTO,
     get_chapter_read_service,
     get_chapter_service,
@@ -56,6 +57,7 @@ from app.services.course_service import (
     get_course_service,
 )
 from app.services.course_summary_service import (
+    CourseSummaryConflictError,
     CourseSummaryDTO,
     CourseSummaryEditedConflictError,
     CourseSummaryError,
@@ -547,7 +549,12 @@ async def generate_course_summary(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (NoEmbeddedDocumentsError, InvalidCourseSummaryScopeModeError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    except (CourseSummaryLockConflictError, CourseSummaryEditedConflictError, ChapterLockTimeoutError) as exc:
+    except (
+        CourseSummaryConflictError,
+        CourseSummaryLockConflictError,
+        CourseSummaryEditedConflictError,
+        ChapterLockTimeoutError,
+    ) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except QuotaExceededError as exc:
         raise HTTPException(
@@ -738,7 +745,12 @@ async def summarize_course_chapter(
         )
     except (ChapterCourseNotFoundError, ChapterNotFoundError) as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except (ChapterEditedConflictError, ChapterLockTimeoutError, ChapterAlreadyGeneratingError) as exc:
+    except (
+        ChapterEditedConflictError,
+        ChapterLockTimeoutError,
+        ChapterAlreadyGeneratingError,
+        ChapterSummaryConflictError,
+    ) as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except GeminiRateLimitError as exc:
         raise HTTPException(

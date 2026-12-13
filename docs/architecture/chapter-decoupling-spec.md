@@ -133,3 +133,6 @@ Tách rõ 2 pha để tránh giữ lock DB khi gọi AI/embedding và tránh vò
 5. **Backlog vận hành bổ sung**:
    - **Cảnh báo & metric Production cho lock guard**: Gắn counter/alert khi cảnh báo thiếu `acquire_course_lock` xuất hiện trên Production để phát hiện sớm đường ghi mới bị sót lock (tránh chìm trong log).
    - **Dọn file mồ côi trên MinIO**: Thêm Celery Beat / cron job đối soát định kỳ giữa bucket MinIO và bảng `documents` để dọn rác trong các trường hợp upload xong MinIO nhưng lỗi DB hoặc xóa DB thành công nhưng lỗi xóa MinIO.
+6. **Căn chỉnh timeout cho `summarize_chapter` đồng bộ & lộ trình `202` bất đồng bộ**:
+   - Trước deploy mốc 1 (`Commit 4` + hardening): hạ `CHAPTER_SUMMARY_LLM_TIMEOUT_SECONDS = 210.0s` (< ngưỡng 240s TCP idle timeout mặc định của Azure Public IP/SLB và < 300s stale recovery); nâng timeout frontend `summarizeCourseChapter` / `generateCourseSummary` từ 120s lên `260.0s`; xác nhận Nginx (`proxy_read_timeout 300s`, `proxy_send_timeout 300s`) và Caddy (`response_header_timeout 300s`, `read_timeout 300s`, `write_timeout 300s`) khớp toàn tầng.
+   - Kế hoạch tiếp theo (tránh giữ HTTP connection lâu trên production tải cao): chuyển endpoint tóm tắt chương sang trả `202 Accepted` ngay sau khi đặt `status="generating"` và chạy nền qua Celery + frontend polling trạng thái (đã có sẵn cột `status` và `generating_started_at`).

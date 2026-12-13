@@ -26,13 +26,7 @@ from app.clients.storage_client import (
 from app.core.config import settings
 from app.core.errors import ChapterLockTimeoutError
 from app.core.interfaces import EmbeddingAdapterProtocol
-from app.repositories.chapter_repo import (
-    ChapterRepository,
-    get_chapter_repo,
-)
-from app.repositories.chapter_repo import (
-    supports_repo_method as _supports_real_repo_method,
-)
+from app.repositories.chapter_repo import ChapterRepository, get_chapter_repo
 from app.repositories.chunk_repo import (
     DocumentChunkRepository,
     get_chunk_repo,
@@ -890,34 +884,24 @@ class DocumentService:
         # Delete metadata row from PostgreSQL first and commit (releasing advisory lock)
         if doc_course_id is not None and self.chapter_repo is not None:
             affected_chapter_ids: set[uuid.UUID] = set()
-            if self.chunk_repo is not None and _supports_real_repo_method(
-                self.chunk_repo, "list_chapter_ids_by_document", DocumentChunkRepository
-            ):
+            if self.chunk_repo is not None:
                 affected_chapter_ids.update(
                     await self.chunk_repo.list_chapter_ids_by_document(doc_id)
                 )
-            if _supports_real_repo_method(
-                self.chapter_repo, "list_by_source_document", ChapterRepository
+            for ch in await self.chapter_repo.list_by_source_document(
+                source_document_id=doc_id, user_id=user_id
             ):
-                for ch in await self.chapter_repo.list_by_source_document(
-                    source_document_id=doc_id, user_id=user_id
-                ):
-                    if getattr(ch, "course_id", None) == doc_course_id:
-                        affected_chapter_ids.add(ch.id)
-            if affected_chapter_ids and _supports_real_repo_method(
-                self.chapter_repo, "increment_content_version", ChapterRepository
-            ):
+                if getattr(ch, "course_id", None) == doc_course_id:
+                    affected_chapter_ids.add(ch.id)
+            if affected_chapter_ids:
                 await self.chapter_repo.increment_content_version(
                     list(affected_chapter_ids),
                     course_id=doc_course_id,
                 )
-            if _supports_real_repo_method(
-                self.course_repo, "increment_chapter_structure_version", CourseRepository
-            ):
-                await self.course_repo.increment_chapter_structure_version(
-                    course_id=doc_course_id,
-                    user_id=user_id,
-                )
+            await self.course_repo.increment_chapter_structure_version(
+                course_id=doc_course_id,
+                user_id=user_id,
+            )
 
         await self.document_repo.delete(document)
         db_session = getattr(self.document_repo, "session", None)
