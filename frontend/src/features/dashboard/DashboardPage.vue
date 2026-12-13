@@ -443,24 +443,6 @@ const formatShortDate = (iso: string) =>
                   </span>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                  <span
-                    v-if="c.mastery_status === 'on_track'"
-                    class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200"
-                  >
-                    Ổn định
-                  </span>
-                  <span
-                    v-else-if="c.mastery_status === 'needs_attention'"
-                    class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-50 text-amber-700 border border-amber-200"
-                  >
-                    Cần củng cố
-                  </span>
-                  <span
-                    v-else
-                    class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-slate-100 text-slate-600 border border-slate-200"
-                  >
-                    Chưa bắt đầu
-                  </span>
                   <span class="text-xs font-mono font-extrabold text-[#6D28D9] tabular-nums">
                     {{ Math.round(c.progress_percent ?? 0) }}% hoàn thành
                   </span>
