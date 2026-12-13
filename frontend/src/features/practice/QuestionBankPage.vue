@@ -1,10 +1,8 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 import {
   Check,
-  Search,
-  Sparkles,
   ChevronLeft,
   ChevronRight,
   Trash2,
@@ -14,6 +12,7 @@ import Button from '../../components/ui/Button.vue';
 import Skeleton from '../../components/ui/Skeleton.vue';
 import AIMarkdown from '../../components/ui/AIMarkdown.vue';
 import { useUIStore } from '../../stores/ui';
+import { cleanChapterTitle } from '../../utils/chapterTitle';
 import {
   useCourses,
   useCourseChapters,
@@ -126,8 +125,6 @@ const router = useRouter();
 const uiStore = useUIStore();
 
 const questionType = ref<QuestionType | ''>('');
-const searchInput = ref('');
-const debouncedQuery = ref('');
 const courseId = ref('');
 const chapterId = ref('');
 const difficulty = ref<DifficultyLevel | ''>('');
@@ -137,19 +134,6 @@ const selectedIds = ref<string[]>([]);
 const knownItemsMap = ref<Map<string, PersonalQuestionBankItemDTO>>(new Map());
 const activeId = ref<string | null>(null);
 const showAnswer = ref(true);
-
-let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-watch(searchInput, (val) => {
-  if (debounceTimer !== null) clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(() => {
-    debouncedQuery.value = val.trim();
-    page.value = 1;
-  }, 250);
-});
-
-onUnmounted(() => {
-  if (debounceTimer !== null) clearTimeout(debounceTimer);
-});
 
 const { data: coursesData } = useCourses();
 const courses = computed(() => coursesData.value?.items || []);
@@ -163,7 +147,6 @@ const bankQueryParams = computed(() => ({
   chapter_id: chapterId.value || undefined,
   question_type: (questionType.value || undefined) as QuestionType | undefined,
   difficulty: (difficulty.value || undefined) as DifficultyLevel | undefined,
-  q: debouncedQuery.value || undefined,
   page: page.value,
   limit: PAGE_LIMIT,
 }));
@@ -259,7 +242,9 @@ const handleCreateQuiz = async () => {
       description: `Khởi tạo thành công đề từ ${selectedIds.value.length} câu hỏi đã chọn.`,
       variant: 'success',
     });
-    void router.push(`/practice/${result.bank.id}/attempt?attempt_id=${result.attempt_id}`);
+    void router.push(
+      `/practice/${result.bank.id}/attempt?attempt_id=${result.attempt_id}&from=question-bank`,
+    );
   } catch (err) {
     uiStore.addToast({
       title: 'Không thể tạo đề',
@@ -294,100 +279,73 @@ const activeOptions = computed(() =>
 </script>
 
 <template>
-  <div class="space-y-5 pb-24">
+  <div class="flex flex-col gap-3.5 lg:h-[calc(100dvh-8.5rem)] lg:overflow-hidden">
     <!-- Header -->
-    <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-      <div>
-        <h1 class="text-2xl font-extrabold text-text-primary tracking-tight">Ngân hàng câu hỏi</h1>
-        <p class="text-xs sm:text-sm text-text-secondary mt-0.5">
-          Danh sách câu hỏi bạn đã khởi tạo trong quá trình học tập và luyện đề.
-        </p>
-      </div>
-
-      <Button variant="outline" size="md" class="shrink-0 bg-surface" @click="router.push('/practice')">
-        <template #leftIcon>
-          <Sparkles class="w-4 h-4 text-primary-text" />
-        </template>
-        Sinh thêm câu hỏi bằng AI
-      </Button>
+    <div class="shrink-0">
+      <h1 class="text-2xl font-extrabold text-text-primary tracking-tight">Ngân hàng câu hỏi</h1>
+      <p class="text-xs sm:text-sm text-text-secondary mt-0.5">
+        Danh sách câu hỏi bạn đã khởi tạo trong quá trình học tập và luyện đề.
+      </p>
     </div>
 
-    <!-- 4 Underline Tabs -->
-    <div class="border-b border-border flex items-center gap-6 overflow-x-auto">
-      <button
-        v-for="tab in tabs"
-        :key="tab.key || 'all'"
-        type="button"
-        :class="`pb-2.5 text-xs sm:text-sm font-bold inline-flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
-          questionType === tab.key
-            ? 'border-primary text-primary-text'
-            : 'border-transparent text-text-secondary hover:text-text-primary'
-        }`"
-        @click="() => { questionType = tab.key; page = 1; }"
-      >
-        <span>{{ tab.label }}</span>
-        <span
-          :class="`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+    <!-- Tabs + Right-aligned Filter Dropdowns -->
+    <div class="shrink-0 border-b border-border flex flex-col lg:flex-row lg:items-end lg:justify-between gap-3">
+      <div class="flex items-center gap-5 overflow-x-auto -mb-px shrink-0">
+        <button
+          v-for="tab in tabs"
+          :key="tab.key || 'all'"
+          type="button"
+          :class="`pb-2.5 text-xs sm:text-sm font-bold inline-flex items-center gap-2 border-b-2 transition-colors whitespace-nowrap cursor-pointer ${
             questionType === tab.key
-              ? 'bg-primary-container text-primary-text'
-              : 'bg-surface-container text-text-secondary'
+              ? 'border-primary text-primary-text'
+              : 'border-transparent text-text-secondary hover:text-text-primary'
           }`"
+          @click="() => { questionType = tab.key; page = 1; }"
         >
-          {{ tab.count }}
-        </span>
-      </button>
-    </div>
-
-    <!-- 4-column Filter Bar -->
-    <div class="grid grid-cols-1 md:grid-cols-12 gap-3">
-      <div class="md:col-span-4 relative">
-        <Search
-          class="w-4 h-4 text-text-muted absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-          aria-hidden="true"
-        />
-        <input
-          v-model="searchInput"
-          type="text"
-          placeholder="Tìm nội dung câu hỏi..."
-          class="w-full h-[40px] pl-10 pr-3.5 py-2 rounded-xl border border-border bg-surface text-xs font-medium text-text-primary placeholder:text-text-muted focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
-        />
+          <span>{{ tab.label }}</span>
+          <span
+            :class="`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+              questionType === tab.key
+                ? 'bg-primary-container text-primary-text'
+                : 'bg-surface-container text-text-secondary'
+            }`"
+          >
+            {{ tab.count }}
+          </span>
+        </button>
       </div>
 
-      <div class="md:col-span-3">
+      <div class="flex flex-wrap sm:flex-nowrap items-center gap-2 pb-2 lg:ml-auto">
         <select
           v-model="courseId"
           aria-label="Lọc theo môn học"
-          class="w-full h-[40px] px-3.5 py-2 rounded-xl border border-border bg-surface text-xs font-medium text-text-primary truncate focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
+          class="w-full sm:w-48 lg:w-52 h-9 px-3 py-1.5 rounded-lg border border-border bg-surface text-xs font-medium text-text-primary truncate focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
           @change="() => { chapterId = ''; page = 1; }"
         >
           <option value="">Môn: Tất cả môn học</option>
           <option v-for="c in courses" :key="c.id" :value="c.id">Môn: {{ c.name }}</option>
         </select>
-      </div>
 
-      <div class="md:col-span-3">
         <select
           v-model="chapterId"
           :disabled="!courseId"
           aria-label="Lọc theo chương học"
-          class="w-full h-[40px] px-3.5 py-2 rounded-xl border border-border bg-surface text-xs font-medium text-text-primary truncate disabled:bg-surface-container-low disabled:text-text-muted disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
+          class="w-full sm:w-44 lg:w-48 h-9 px-3 py-1.5 rounded-lg border border-border bg-surface text-xs font-medium text-text-primary truncate disabled:bg-surface-container-low disabled:text-text-muted disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
           @change="page = 1"
         >
           <option v-if="!courseId" value="">Chương: chọn môn trước</option>
           <template v-else>
             <option value="">Chương: Tất cả chương</option>
             <option v-for="(ch, idx) in chapters" :key="ch.id" :value="ch.id">
-              Chương {{ ch.chapter_index || idx + 1 }}: {{ ch.title }}
+              Chương {{ ch.chapter_index || idx + 1 }}: {{ cleanChapterTitle(ch.title) }}
             </option>
           </template>
         </select>
-      </div>
 
-      <div class="md:col-span-2">
         <select
           v-model="difficulty"
           aria-label="Lọc theo độ khó"
-          class="w-full h-[40px] px-3.5 py-2 rounded-xl border border-border bg-surface text-xs font-medium text-text-primary truncate focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
+          class="w-full sm:w-36 lg:w-36 h-9 px-3 py-1.5 rounded-lg border border-border bg-surface text-xs font-medium text-text-primary truncate focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
           @change="page = 1"
         >
           <option value="">Độ khó: Tất cả</option>
@@ -422,13 +380,13 @@ const activeOptions = computed(() =>
       <p class="text-xs text-text-secondary max-w-md mx-auto">
         Hãy vào trang Sinh bộ đề luyện tập để tạo câu hỏi mới hoặc xóa bộ lọc hiện tại.
       </p>
-      <Button variant="primary" @click="router.push('/practice')">Sinh thêm câu hỏi bằng AI</Button>
+      <Button variant="primary" @click="router.push('/practice')">Đi tới Luyện đề &amp; Kiểm tra</Button>
     </Card>
 
-    <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+    <div v-else class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-5 lg:items-stretch">
       <!-- Left Column (8 cols) -->
-      <div class="lg:col-span-8 space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-text-secondary">
+      <div class="lg:col-span-8 flex flex-col min-h-0 gap-2.5">
+        <div class="shrink-0 flex flex-wrap items-center justify-between gap-2 px-1 text-xs text-text-secondary">
           <button
             type="button"
             class="inline-flex items-center gap-2 font-medium text-text-primary cursor-pointer"
@@ -466,11 +424,11 @@ const activeOptions = computed(() =>
           </div>
         </div>
 
-        <div class="space-y-2.5">
+        <div :class="['flex-1 min-h-0 lg:overflow-y-auto space-y-2 p-0.5 pr-1.5', selectedIds.length > 0 ? 'pb-16' : '']">
           <div
             v-for="item in items"
             :key="item.id"
-            :class="`rounded-xl border px-4 py-3.5 transition-all flex items-start justify-between gap-3 ${
+            :class="`rounded-xl border px-3.5 py-2.5 transition-all flex items-start justify-between gap-3 ${
               selectedIds.includes(item.id)
                 ? 'bg-primary-container/45 border-primary-border'
                 : 'bg-surface border-border hover:border-primary-border/80'
@@ -493,7 +451,7 @@ const activeOptions = computed(() =>
 
               <button
                 type="button"
-                class="min-w-0 flex-1 space-y-2 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-lg"
+                class="min-w-0 flex-1 space-y-1.5 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-lg"
                 @click="activeId = item.id"
               >
                 <p class="text-xs sm:text-[13px] font-semibold text-text-primary leading-snug line-clamp-2">
@@ -522,7 +480,7 @@ const activeOptions = computed(() =>
         </div>
 
         <!-- Pagination -->
-        <div class="flex items-center justify-center gap-1.5 pt-2">
+        <div class="shrink-0 flex items-center justify-center gap-1.5 pt-1">
           <button
             type="button"
             :disabled="page <= 1"
@@ -563,9 +521,13 @@ const activeOptions = computed(() =>
       </div>
 
       <!-- Right Column (4 cols): Question Preview -->
-      <div class="lg:col-span-4 lg:sticky lg:top-20">
-        <Card v-if="activeQuestion" class="p-5 rounded-2xl border border-border space-y-4">
-          <div class="space-y-2.5">
+      <div class="lg:col-span-4 min-h-0 flex flex-col">
+        <Card
+          v-if="activeQuestion"
+          no-padding
+          class="rounded-2xl border border-border flex flex-col lg:h-full overflow-hidden"
+        >
+          <div class="px-5 pt-4 pb-3 border-b border-border/60 shrink-0 space-y-2">
             <p class="text-[11px] font-bold uppercase tracking-wider text-text-muted">
               XEM TRƯỚC CÂU ĐANG CHỌN
             </p>
@@ -594,104 +556,89 @@ const activeOptions = computed(() =>
             </div>
           </div>
 
-          <div class="text-sm font-bold text-text-primary leading-relaxed">
-            <AIMarkdown :content="activeQuestion.content" />
-          </div>
+          <div class="px-5 py-3 flex-1 min-h-0 overflow-y-auto space-y-3">
+            <div class="text-sm font-bold text-text-primary leading-relaxed">
+              <AIMarkdown :content="activeQuestion.content" />
+            </div>
 
-          <div v-if="activeOptions.length > 0" class="space-y-2">
-            <div
-              v-for="(opt, idx) in activeOptions"
-              :key="idx"
-              :class="`rounded-xl border px-3 py-2.5 text-xs flex items-start gap-2.5 transition-colors ${
-                showAnswer && isOptionCorrect(opt, idx, activeQuestion.correct_answer)
-                  ? 'border-success bg-success-container/60 text-text-primary font-semibold'
-                  : 'border-border bg-surface text-text-secondary'
-              }`"
-            >
-              <span
-                :class="`w-5 h-5 rounded-md shrink-0 flex items-center justify-center text-[11px] font-bold ${
+            <div v-if="activeOptions.length > 0" class="space-y-2">
+              <div
+                v-for="(opt, idx) in activeOptions"
+                :key="idx"
+                :class="`rounded-xl border px-3 py-2.5 text-xs flex items-start gap-2.5 transition-colors ${
                   showAnswer && isOptionCorrect(opt, idx, activeQuestion.correct_answer)
-                    ? 'bg-success text-white'
-                    : 'bg-surface-container text-text-secondary'
+                    ? 'border-success bg-success-container/60 text-text-primary font-semibold'
+                    : 'border-border bg-surface text-text-secondary'
                 }`"
               >
-                {{ String.fromCharCode(65 + idx) }}
+                <span
+                  :class="`w-5 h-5 rounded-md shrink-0 flex items-center justify-center text-[11px] font-bold ${
+                    showAnswer && isOptionCorrect(opt, idx, activeQuestion.correct_answer)
+                      ? 'bg-success text-white'
+                      : 'bg-surface-container text-text-secondary'
+                  }`"
+                >
+                  {{ String.fromCharCode(65 + idx) }}
+                </span>
+                <span class="leading-relaxed flex-1">{{ opt.replace(/^[A-Da-d][.)]\s*/, '') }}</span>
+                <Check
+                  v-if="showAnswer && isOptionCorrect(opt, idx, activeQuestion.correct_answer)"
+                  class="w-4 h-4 text-success shrink-0 mt-0.5"
+                  :stroke-width="3"
+                />
+              </div>
+            </div>
+
+            <div
+              v-if="showAnswer && activeOptions.length === 0 && activeQuestion.correct_answer"
+              class="p-3 rounded-xl bg-success-container/50 border border-success-border space-y-1"
+            >
+              <p class="text-[10px] font-extrabold uppercase tracking-wider text-success">
+                ĐÁP ÁN THAM KHẢO
+              </p>
+              <div class="text-xs text-text-primary leading-relaxed">
+                <AIMarkdown :content="activeQuestion.correct_answer" />
+              </div>
+            </div>
+
+            <div
+              v-if="showAnswer && activeQuestion.explanation"
+              class="p-3.5 rounded-xl bg-surface-container-low border border-border space-y-1"
+            >
+              <p class="text-[10px] font-extrabold uppercase tracking-wider text-text-muted">
+                GIẢI THÍCH
+              </p>
+              <div class="text-xs text-text-secondary leading-relaxed">
+                <AIMarkdown :content="activeQuestion.explanation" />
+              </div>
+            </div>
+          </div>
+
+          <div class="px-5 py-3 border-t border-border/60 shrink-0 space-y-2 bg-surface">
+            <div class="flex items-center justify-between text-xs">
+              <span class="text-text-muted">
+                {{ showAnswer ? 'Đáp án đang hiển thị' : 'Đáp án đang ẩn' }}
               </span>
-              <span class="leading-relaxed flex-1">{{ opt.replace(/^[A-Da-d][.)]\s*/, '') }}</span>
-              <Check
-                v-if="showAnswer && isOptionCorrect(opt, idx, activeQuestion.correct_answer)"
-                class="w-4 h-4 text-success shrink-0 mt-0.5"
-                :stroke-width="3"
-              />
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg border border-border bg-surface text-xs font-semibold text-text-primary hover:bg-surface-container-low cursor-pointer"
+                @click="showAnswer = !showAnswer"
+              >
+                {{ showAnswer ? 'Ẩn đáp án' : 'Hiện đáp án' }}
+              </button>
             </div>
-          </div>
 
-          <div
-            v-if="showAnswer && activeOptions.length === 0 && activeQuestion.correct_answer"
-            class="p-3 rounded-xl bg-success-container/50 border border-success-border space-y-1"
-          >
-            <p class="text-[10px] font-extrabold uppercase tracking-wider text-success">
-              ĐÁP ÁN THAM KHẢO
-            </p>
-            <div class="text-xs text-text-primary leading-relaxed">
-              <AIMarkdown :content="activeQuestion.correct_answer" />
+            <div class="text-center pt-0.5">
+              <button
+                type="button"
+                :disabled="softDeleteMutation.isPending.value"
+                class="inline-flex items-center gap-1.5 text-xs font-semibold text-error underline underline-offset-2 hover:opacity-80 cursor-pointer disabled:opacity-40"
+                @click="handleSoftDelete(activeQuestion.id)"
+              >
+                <Trash2 class="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Xóa khỏi ngân hàng của tôi</span>
+              </button>
             </div>
-          </div>
-
-          <div
-            v-if="showAnswer && activeQuestion.explanation"
-            class="p-3.5 rounded-xl bg-surface-container-low border border-border space-y-1"
-          >
-            <p class="text-[10px] font-extrabold uppercase tracking-wider text-text-muted">
-              GIẢI THÍCH
-            </p>
-            <div class="text-xs text-text-secondary leading-relaxed">
-              <AIMarkdown :content="activeQuestion.explanation" />
-            </div>
-          </div>
-
-          <div class="flex items-center justify-between pt-1 border-t border-border/60 text-xs">
-            <span class="text-text-muted">
-              {{ showAnswer ? 'Đáp án đang hiển thị' : 'Đáp án đang ẩn' }}
-            </span>
-            <button
-              type="button"
-              class="px-3 py-1.5 rounded-lg border border-border bg-surface text-xs font-semibold text-text-primary hover:bg-surface-container-low cursor-pointer"
-              @click="showAnswer = !showAnswer"
-            >
-              {{ showAnswer ? 'Ẩn đáp án' : 'Hiện đáp án' }}
-            </button>
-          </div>
-
-          <div class="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              :disabled="activeIndex <= 0"
-              class="py-2 px-3 rounded-xl border border-border bg-surface text-xs font-semibold text-text-primary hover:bg-surface-container-low disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-              @click="() => { if (activeIndex > 0) activeId = items[activeIndex - 1].id; }"
-            >
-              ← Câu trước
-            </button>
-            <button
-              type="button"
-              :disabled="activeIndex < 0 || activeIndex >= items.length - 1"
-              class="py-2 px-3 rounded-xl border border-border bg-surface text-xs font-semibold text-text-primary hover:bg-surface-container-low disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
-              @click="() => { if (activeIndex >= 0 && activeIndex < items.length - 1) activeId = items[activeIndex + 1].id; }"
-            >
-              Câu tiếp →
-            </button>
-          </div>
-
-          <div class="text-center pt-1">
-            <button
-              type="button"
-              :disabled="softDeleteMutation.isPending.value"
-              class="inline-flex items-center gap-1.5 text-xs font-semibold text-error underline underline-offset-2 hover:opacity-80 cursor-pointer disabled:opacity-40"
-              @click="handleSoftDelete(activeQuestion.id)"
-            >
-              <Trash2 class="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Xóa khỏi ngân hàng của tôi</span>
-            </button>
           </div>
         </Card>
       </div>

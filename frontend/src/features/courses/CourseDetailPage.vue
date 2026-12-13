@@ -60,7 +60,9 @@ import { getCompletedBankIds, getExamUnlockStatus } from '../practice/examUnlock
 import {
   buildChapterBankVersionMap,
   formatChapterBankDisplayTitle,
+  selectLatestChapterBanks,
 } from './chapterQuizHelpers';
+import { cleanChapterTitle } from '../../utils/chapterTitle';
 import {
   DOCUMENT_ROLE_OPTIONS,
   groupDocumentsByFolder,
@@ -116,6 +118,15 @@ watch(id, () => {
   isFinalPromptDismissedLocally.value = false;
   summaryScopeTab.value = 'document_outline';
 });
+
+watch(
+  () => route.query.tab,
+  (tab) => {
+    if (tab === 'practice') activeTab.value = 'practice';
+    else if (tab === 'materials') activeTab.value = 'materials';
+    else if (tab === 'summary') activeTab.value = 'summary';
+  },
+);
 
 const toggleMaterialFolder = (roleKey: DocumentRole) => {
   expandedMaterialFolders.value = {
@@ -385,13 +396,11 @@ const formatCourseBankTitle = (bank: PracticeQuestionBankDTO): string => {
 // BS-05 & BS-06: Group into Bài tập theo chương, Bài ôn tập (midterm + custom/other), Bài tập tổng kết (final)
 const practiceGroups = computed(() => {
   const versionMap = chapterBankVersionMap.value;
-  const chapterBanks = [...questionBanks.value]
-    .filter((b) => b.preset_type === 'chapter_review' || b.bank_type === 'chapter')
-    .sort((a, b) => {
-      const chDiff = (a.chapter_index ?? 999) - (b.chapter_index ?? 999);
-      if (chDiff !== 0) return chDiff;
-      return (versionMap.get(a.id) ?? 0) - (versionMap.get(b.id) ?? 0);
-    });
+  const allChapterBanks = questionBanks.value.filter(
+    (b) => b.preset_type === 'chapter_review' || b.bank_type === 'chapter',
+  );
+  const chapterBanks = selectLatestChapterBanks(allChapterBanks, versionMap);
+  const olderChapterBanksCount = allChapterBanks.length - chapterBanks.length;
   const finalBanks = questionBanks.value.filter(
     (b) => b.preset_type === 'final' && b.bank_type !== 'consolidated',
   );
@@ -406,8 +415,12 @@ const practiceGroups = computed(() => {
     {
       key: 'chapter' as const,
       title: 'Bài tập theo chương',
-      subtitle: `${chapterBanks.length} bài tập • Ôn tập củng cố từng chương`,
+      subtitle:
+        olderChapterBanksCount > 0
+          ? `${chapterBanks.length} bài tập mới nhất • Ôn tập củng cố từng chương`
+          : `${chapterBanks.length} bài tập • Ôn tập củng cố từng chương`,
       banks: chapterBanks,
+      olderCount: olderChapterBanksCount,
       emptyHint:
         'Chưa có bài tập theo chương. Hãy mở trang Tóm tắt chương hoặc vào Công cụ AI → Luyện tập để tạo đề.',
       emptyActionLabel: 'Đi tới Tóm tắt chương',
@@ -418,6 +431,7 @@ const practiceGroups = computed(() => {
       title: 'Bài ôn tập',
       subtitle: `${reviewBanks.length} bộ đề • Đề ôn tập tự chọn, giữa kỳ & củng cố phần yếu (không khóa)`,
       banks: reviewBanks,
+      olderCount: 0,
       emptyHint:
         'Chưa có Bài ôn tập nào. Bạn có thể tạo bộ đề tự chọn bất cứ lúc nào tại Công cụ AI → Luyện tập.',
       emptyActionLabel: 'Tới Công cụ AI → Luyện tập',
@@ -428,6 +442,7 @@ const practiceGroups = computed(() => {
       title: 'Bài tập tổng kết',
       subtitle: `${finalBanks.length} bộ đề • Tổng hợp kiến thức toàn bộ học phần`,
       banks: finalBanks,
+      olderCount: 0,
       emptyHint:
         'Chưa có Bài tập tổng kết. Sau khi tóm tắt xong toàn bộ các chương, bạn có thể tạo đề tổng kết tại Công cụ AI → Luyện tập.',
       emptyActionLabel: 'Tạo tại Công cụ AI → Luyện tập',
@@ -470,18 +485,22 @@ const handleStartPractice = (bank: PracticeQuestionBankDTO) => {
   );
   if (activeAttempt) {
     selectedBank.value = null;
-    void router.push(`/practice/${bank.id}/attempt?attempt_id=${activeAttempt.id}`);
+    void router.push(
+      `/practice/${bank.id}/attempt?attempt_id=${activeAttempt.id}&from=course-practice`,
+    );
     return;
   }
 
   startAttemptMutation.mutate(bank.id, {
     onSuccess: (res) => {
       selectedBank.value = null;
-      void router.push(`/practice/${bank.id}/attempt?attempt_id=${res.attempt_id}`);
+      void router.push(
+        `/practice/${bank.id}/attempt?attempt_id=${res.attempt_id}&from=course-practice`,
+      );
     },
     onError: () => {
       selectedBank.value = null;
-      void router.push(`/practice/${bank.id}/attempt`);
+      void router.push(`/practice/${bank.id}/attempt?from=course-practice`);
     },
   });
 };
@@ -490,14 +509,6 @@ const getRoleLabel = (role?: string) => {
   const found = DOCUMENT_ROLE_OPTIONS.find((item) => item.value === role);
   return found ? found.label : 'Bài giảng từng buổi';
 };
-
-const cleanChapterTitle = (title: string) =>
-  title
-    .replace(/\.(pdf|docx?|pptx?)$/i, '')
-    .replace(/^[A-Z]{2,6}\d{2,4}[_\-\s]+/i, '')
-    .replace(/^(chương|chapter|ch\.?)\s*\d+\s*[:.\-–—_]?\s*/i, '')
-    .replace(/_/g, ' ')
-    .trim() || title;
 
 const formatScore = (score: number | string, maxScore?: number | null) => {
   const num = Number(score);
@@ -1183,74 +1194,88 @@ const formatScore = (score: number | string, maxScore?: number | null) => {
                   <span>{{ group.emptyActionLabel }}</span>
                 </RouterLink>
               </div>
-              <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div
-                  v-for="bank in group.banks"
-                  :key="bank.id"
-                  :class="`p-4 rounded-xl border transition-colors flex items-center justify-between gap-3 ${
-                    getBankUnlockStatus(bank).isLocked
-                      ? 'border-border/70 bg-surface-container-low/30 opacity-85'
-                      : 'border-border hover:border-primary bg-surface-container-low/50 hover:bg-surface'
-                  }`"
-                >
-                  <button
-                    type="button"
-                    class="min-w-0 flex-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-lg"
-                    @click="() => {
-                      const unlock = getBankUnlockStatus(bank);
-                      if (unlock.isLocked) {
-                        uiStore.addToast({
-                          title: 'Bài tập tổng kết đang khóa',
-                          description: unlock.lockReason || undefined,
-                          variant: 'warning',
-                        });
-                        return;
-                      }
-                      selectedBank = bank;
-                    }"
+              <div v-else class="space-y-3">
+                <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div
+                    v-for="bank in group.banks"
+                    :key="bank.id"
+                    :class="`p-4 rounded-xl border transition-colors flex items-center justify-between gap-3 ${
+                      getBankUnlockStatus(bank).isLocked
+                        ? 'border-border/70 bg-surface-container-low/30 opacity-85'
+                        : 'border-border hover:border-primary bg-surface-container-low/50 hover:bg-surface'
+                    }`"
                   >
-                    <div class="flex items-center gap-2 min-w-0">
-                      <Lock
-                        v-if="getBankUnlockStatus(bank).isLocked"
-                        class="w-3.5 h-3.5 text-warning shrink-0"
-                        aria-hidden="true"
-                      />
-                      <p class="text-sm font-bold text-text-primary truncate">
-                        {{ formatCourseBankTitle(bank) }}
+                    <button
+                      type="button"
+                      class="min-w-0 flex-1 text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded-lg"
+                      @click="() => {
+                        const unlock = getBankUnlockStatus(bank);
+                        if (unlock.isLocked) {
+                          uiStore.addToast({
+                            title: 'Bài tập tổng kết đang khóa',
+                            description: unlock.lockReason || undefined,
+                            variant: 'warning',
+                          });
+                          return;
+                        }
+                        selectedBank = bank;
+                      }"
+                    >
+                      <div class="flex items-center gap-2 min-w-0">
+                        <Lock
+                          v-if="getBankUnlockStatus(bank).isLocked"
+                          class="w-3.5 h-3.5 text-warning shrink-0"
+                          aria-hidden="true"
+                        />
+                        <p class="text-sm font-bold text-text-primary truncate">
+                          {{ formatCourseBankTitle(bank) }}
+                        </p>
+                      </div>
+                      <p
+                        v-if="getBankUnlockStatus(bank).isLocked && getBankUnlockStatus(bank).lockReason"
+                        class="text-[11px] text-warning mt-1 line-clamp-2"
+                      >
+                        {{ getBankUnlockStatus(bank).lockReason }}
                       </p>
-                    </div>
-                    <p
-                      v-if="getBankUnlockStatus(bank).isLocked && getBankUnlockStatus(bank).lockReason"
-                      class="text-[11px] text-warning mt-1 line-clamp-2"
+                      <span
+                        v-if="
+                          (bank.preset_type === 'chapter_review' || bank.bank_type === 'chapter') &&
+                          completedBankIds.has(bank.id)
+                        "
+                        class="inline-flex items-center gap-1 text-[11px] font-semibold text-success mt-1"
+                      >
+                        <CheckCircle2 class="w-3 h-3" aria-hidden="true" />
+                        <span>Đã hoàn thành</span>
+                      </span>
+                    </button>
+                    <Button
+                      :variant="getBankUnlockStatus(bank).isLocked ? 'ghost' : 'outline'"
+                      size="sm"
+                      :disabled="getBankUnlockStatus(bank).isLocked"
+                      :title="getBankUnlockStatus(bank).lockReason || undefined"
+                      class="shrink-0 min-w-[96px] max-sm:min-h-[44px]"
+                      @click="handleStartPractice(bank)"
                     >
-                      {{ getBankUnlockStatus(bank).lockReason }}
-                    </p>
-                    <span
-                      v-if="
-                        (bank.preset_type === 'chapter_review' || bank.bank_type === 'chapter') &&
-                        completedBankIds.has(bank.id)
-                      "
-                      class="inline-flex items-center gap-1 text-[11px] font-semibold text-success mt-1"
-                    >
-                      <CheckCircle2 class="w-3 h-3" aria-hidden="true" />
-                      <span>Đã hoàn thành</span>
-                    </span>
-                  </button>
-                  <Button
-                    :variant="getBankUnlockStatus(bank).isLocked ? 'ghost' : 'outline'"
-                    size="sm"
-                    :disabled="getBankUnlockStatus(bank).isLocked"
-                    :title="getBankUnlockStatus(bank).lockReason || undefined"
-                    class="shrink-0 min-w-[96px] max-sm:min-h-[44px]"
-                    @click="handleStartPractice(bank)"
-                  >
-                    <template #leftIcon>
-                      <Lock v-if="getBankUnlockStatus(bank).isLocked" class="w-3.5 h-3.5" />
-                      <Play v-else class="w-3.5 h-3.5" />
-                    </template>
-                    {{ getBankUnlockStatus(bank).isLocked ? 'Khóa' : 'Làm bài' }}
-                  </Button>
+                      <template #leftIcon>
+                        <Lock v-if="getBankUnlockStatus(bank).isLocked" class="w-3.5 h-3.5" />
+                        <Play v-else class="w-3.5 h-3.5" />
+                      </template>
+                      {{ getBankUnlockStatus(bank).isLocked ? 'Khóa' : 'Làm bài' }}
+                    </Button>
+                  </div>
                 </div>
+                <p
+                  v-if="group.olderCount > 0"
+                  class="text-xs text-text-secondary flex flex-wrap items-center justify-between gap-2 pt-1"
+                >
+                  <span>Đang ẩn {{ group.olderCount }} phiên bản cũ.</span>
+                  <RouterLink
+                    :to="`/practice?course_id=${course.id}`"
+                    class="font-semibold text-primary-text hover:underline"
+                  >
+                    Xem tất cả tại Luyện đề &amp; Kiểm tra →
+                  </RouterLink>
+                </p>
               </div>
             </div>
           </div>

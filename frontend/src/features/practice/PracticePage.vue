@@ -10,12 +10,15 @@ import {
   AlertCircle,
   Check,
   Lock,
+  Clock,
+  Trash2,
 } from 'lucide-vue-next';
 import Card from '../../components/ui/Card.vue';
 import Button from '../../components/ui/Button.vue';
 import Badge from '../../components/ui/Badge.vue';
 import Skeleton from '../../components/ui/Skeleton.vue';
 import Modal from '../../components/ui/Modal.vue';
+import ConfirmDialog from '../../components/ui/ConfirmDialog.vue';
 import { useUIStore } from '../../stores/ui';
 import {
   useQuestionBanks,
@@ -25,10 +28,17 @@ import {
   useCourses,
   useCourseChapters,
   useStartAttempt,
+  useDeleteQuestionBank,
 } from './composables';
-import { getCompletedBankIds, getExamUnlockStatus } from './examUnlockUtils';
+import {
+  buildBankAttemptSummaryMap,
+  EMPTY_BANK_ATTEMPT_SUMMARY,
+  getCompletedBankIds,
+  getExamUnlockStatus,
+} from './examUnlockUtils';
 import ExportButtons from './components/ExportButtons.vue';
 import { EDUSENSE_3D_ASSETS } from '../../components/ui/edusenseAssets';
+import { cleanChapterTitle } from '../../utils/chapterTitle';
 import {
   DEFAULT_QUESTION_BANK_FALLBACK_MESSAGE,
   SYSTEM_PRESET_MATRICES,
@@ -45,6 +55,7 @@ import {
 
 type GeneratorMode = 'custom' | 'preset';
 type BankFilterKey = 'all' | 'chapter_review' | 'midterm' | 'final' | 'custom';
+type StatusFilterKey = 'all' | 'graded' | 'in_progress' | 'not_started';
 
 const router = useRouter();
 const route = useRoute();
@@ -91,6 +102,9 @@ const createdBank = ref<PracticeQuestionBankDTO | null>(null);
 const regeneratingBankId = ref<string | null>(null);
 const startingBankId = ref<string | null>(null);
 const bankFilter = ref<BankFilterKey>('all');
+const statusFilter = ref<StatusFilterKey>('all');
+const listCourseFilter = ref<string>(initialCourseParam || 'all');
+const bankToDelete = ref<{ id: string; title: string } | null>(null);
 
 // Queries & Mutations
 const {
@@ -108,7 +122,7 @@ const banks = computed(() =>
   })
 );
 
-const { data: attemptsData, isLoading: isLoadingAttempts } = usePracticeAttempts();
+const { data: attemptsData, isLoading: isLoadingAttempts } = usePracticeAttempts({ limit: 100 });
 const attempts = computed(() => attemptsData.value?.data || []);
 
 const { data: coursesData } = useCourses();
@@ -150,6 +164,17 @@ watch(courseChapters, (list) => {
   }
 });
 
+watch(
+  () => route.query.course_id,
+  (raw) => {
+    const next = typeof raw === 'string' ? raw : '';
+    listCourseFilter.value = next || 'all';
+    if (next) {
+      selectedCourseId.value = next;
+    }
+  },
+);
+
 const handleToggleChapter = (chapterId: string) => {
   if (selectedChapterIds.value.includes(chapterId)) {
     selectedChapterIds.value = selectedChapterIds.value.filter((id) => id !== chapterId);
@@ -161,6 +186,7 @@ const handleToggleChapter = (chapterId: string) => {
 const generateCustomMutation = useGenerateCustomQuestions();
 const generateCourseMutation = useGenerateCourseQuestions();
 const startAttemptMutation = useStartAttempt();
+const deleteBankMutation = useDeleteQuestionBank();
 
 const totalCustomQuestions = computed(
   () =>
@@ -225,7 +251,7 @@ const handleStartPractice = async (bankId: string) => {
     (a) => a.bank_id === bankId && (a.status === 'in_progress' || a.status === 'grading'),
   );
   if (existingActive) {
-    router.push(`/practice/${bankId}/attempt?attempt_id=${existingActive.id}`);
+    router.push(`/practice/${bankId}/attempt?attempt_id=${existingActive.id}&from=practice`);
     return;
   }
 
@@ -237,7 +263,7 @@ const handleStartPractice = async (bankId: string) => {
       description: 'Lượt làm bài đã được khởi tạo. Chúc bạn làm bài tốt!',
       variant: 'success',
     });
-    router.push(`/practice/${bankId}/attempt?attempt_id=${res.attempt_id}`);
+    router.push(`/practice/${bankId}/attempt?attempt_id=${res.attempt_id}&from=practice`);
   } catch (err) {
     uiStore.addToast({
       title: 'Lỗi bắt đầu bài thi',
@@ -387,14 +413,54 @@ const courseNameById = computed(
 );
 
 const completedBankIds = computed(() => getCompletedBankIds(attempts.value));
+const bankAttemptSummaryMap = computed(() => buildBankAttemptSummaryMap(attempts.value));
+
+const courseFilteredBanks = computed(() =>
+  listCourseFilter.value === 'all'
+    ? banks.value
+    : banks.value.filter((b) => b.course_id === listCourseFilter.value),
+);
+
+const categoryFilteredBanks = computed(() =>
+  bankFilter.value === 'all'
+    ? courseFilteredBanks.value
+    : courseFilteredBanks.value.filter((b) => getBankCategory(b) === bankFilter.value),
+);
+
+const statusFilterPills = computed(() => {
+  const counts = {
+    all: categoryFilteredBanks.value.length,
+    graded: 0,
+    in_progress: 0,
+    not_started: 0,
+  };
+  for (const bank of categoryFilteredBanks.value) {
+    const state = (bankAttemptSummaryMap.value.get(bank.id) ?? EMPTY_BANK_ATTEMPT_SUMMARY).state;
+    counts[state] += 1;
+  }
+
+  const pills: Array<{
+    key: StatusFilterKey;
+    label: string;
+    count: number;
+    hideIfZero?: boolean;
+  }> = [
+    { key: 'all', label: 'Tất cả trạng thái', count: counts.all },
+    { key: 'graded', label: 'Đã làm', count: counts.graded },
+    { key: 'in_progress', label: 'Đang làm', count: counts.in_progress, hideIfZero: true },
+    { key: 'not_started', label: 'Chưa làm', count: counts.not_started },
+  ];
+
+  return pills.filter((p) => !p.hideIfZero || p.count > 0);
+});
 
 const filterPills = computed(() => {
   const counts = {
-    all: banks.value.length,
-    chapter_review: banks.value.filter((b) => getBankCategory(b) === 'chapter_review').length,
-    midterm: banks.value.filter((b) => getBankCategory(b) === 'midterm').length,
-    final: banks.value.filter((b) => getBankCategory(b) === 'final').length,
-    custom: banks.value.filter((b) => getBankCategory(b) === 'custom').length,
+    all: courseFilteredBanks.value.length,
+    chapter_review: courseFilteredBanks.value.filter((b) => getBankCategory(b) === 'chapter_review').length,
+    midterm: courseFilteredBanks.value.filter((b) => getBankCategory(b) === 'midterm').length,
+    final: courseFilteredBanks.value.filter((b) => getBankCategory(b) === 'final').length,
+    custom: courseFilteredBanks.value.filter((b) => getBankCategory(b) === 'custom').length,
   };
 
   const pills: Array<{
@@ -416,25 +482,19 @@ const filterPills = computed(() => {
 const filteredBankRows = computed(() => {
   const chapterVersionMap = buildChapterBankVersionMap(banks.value);
   const list =
-    bankFilter.value === 'all'
-      ? banks.value
-      : banks.value.filter((b) => getBankCategory(b) === bankFilter.value);
+    statusFilter.value === 'all'
+      ? categoryFilteredBanks.value
+      : categoryFilteredBanks.value.filter(
+          (b) =>
+            (bankAttemptSummaryMap.value.get(b.id) ?? EMPTY_BANK_ATTEMPT_SUMMARY).state ===
+            statusFilter.value,
+        );
 
   return list.map((bank) => {
+    const attemptSummary = bankAttemptSummaryMap.value.get(bank.id) ?? EMPTY_BANK_ATTEMPT_SUMMARY;
     const category = getBankCategory(bank);
     const questions = bank.questions || [];
     const qCount = bank.question_count ?? questions.length;
-    const mcCount = questions.filter((q) => q.question_type === 'multiple_choice').length;
-    const saCount = questions.filter((q) => q.question_type === 'short_answer').length;
-    const essayCount = questions.filter((q) => q.question_type === 'essay').length;
-    const breakdownParts: string[] = [];
-    if (mcCount > 0) breakdownParts.push('Trắc nghiệm');
-    if (saCount > 0) breakdownParts.push('Câu hỏi ngắn');
-    if (essayCount > 0) breakdownParts.push('Tự luận');
-    const breakdownText =
-      breakdownParts.join(' · ') ||
-      bank.description ||
-      'Bộ đề luyện tập theo cấu trúc EduSense';
 
     const courseTitle =
       (bank.course_id ? courseNameById.value.get(bank.course_id) : undefined) ||
@@ -471,11 +531,11 @@ const filteredBankRows = computed(() => {
       bank,
       category,
       qCount,
-      breakdownText,
       courseTitle,
       badgeMeta,
       unlock,
       displayTitle,
+      attemptSummary,
     };
   });
 });
@@ -504,6 +564,29 @@ const handleStartCreatedBank = () => {
   const bId = createdBank.value.id;
   createdBank.value = null;
   handleStartPractice(bId);
+};
+
+const handleConfirmDeleteBank = async () => {
+  const target = bankToDelete.value;
+  if (!target || deleteBankMutation.isPending.value) return;
+  try {
+    await deleteBankMutation.mutateAsync(target.id);
+    if (createdBank.value?.id === target.id) {
+      createdBank.value = null;
+    }
+    bankToDelete.value = null;
+    uiStore.addToast({
+      title: 'Đã xóa bộ đề',
+      description: `Bộ đề "${target.title}" đã được xóa.`,
+      variant: 'success',
+    });
+  } catch (err) {
+    uiStore.addToast({
+      title: 'Không thể xóa bộ đề',
+      description: err instanceof Error ? err.message : 'Vui lòng thử lại sau.',
+      variant: 'error',
+    });
+  }
 };
 </script>
 
@@ -798,7 +881,7 @@ const handleStartCreatedBank = () => {
                   aria-hidden="true"
                 />
                 <span class="text-xs sm:text-sm font-medium truncate">
-                  Chương {{ chap.chapter_index }}: {{ chap.title }}
+                  Chương {{ chap.chapter_index }}: {{ cleanChapterTitle(chap.title) }}
                 </span>
               </button>
             </div>
@@ -1117,7 +1200,7 @@ const handleStartCreatedBank = () => {
                   ]"
                   @click="presetChapterId = chap.id"
                 >
-                  Chương {{ chap.chapter_index }}: {{ chap.title }}
+                  Chương {{ chap.chapter_index }}: {{ cleanChapterTitle(chap.title) }}
                 </button>
               </div>
             </div>
@@ -1273,6 +1356,37 @@ const handleStartCreatedBank = () => {
         </div>
       </div>
 
+      <div v-if="banks.length > 0" class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button
+            v-for="pill in statusFilterPills"
+            :key="pill.key"
+            type="button"
+            :class="[
+              'px-3 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer',
+              statusFilter === pill.key
+                ? 'bg-primary-container text-primary-text border border-primary-border'
+                : 'bg-surface-container-low border border-border text-text-secondary hover:text-text-primary',
+            ]"
+            @click="statusFilter = pill.key"
+          >
+            <span>{{ pill.label }}</span>
+            <span class="tabular-nums opacity-85">{{ pill.count }}</span>
+          </button>
+        </div>
+
+        <select
+          v-model="listCourseFilter"
+          aria-label="Lọc bộ đề theo môn học"
+          class="w-full sm:w-56 h-8 px-2.5 py-1 rounded-lg bg-surface border border-border text-xs font-semibold text-text-primary truncate focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <option value="all">Tất cả môn học</option>
+          <option v-for="c in courses" :key="c.id" :value="c.id">
+            {{ c.name }}
+          </option>
+        </select>
+      </div>
+
       <div
         v-if="filteredBankRows.length > 0"
         class="bg-surface rounded-2xl border border-border overflow-hidden divide-y divide-border shadow-[var(--elevation-card)]"
@@ -1301,7 +1415,7 @@ const handleStartCreatedBank = () => {
             </span>
           </div>
 
-          <!-- Title & Course Name -->
+          <!-- Title & Course Name (click graded bank title to view score & answers) -->
           <div class="flex-1 min-w-0">
             <div class="flex items-center gap-1.5 min-w-0">
               <Lock
@@ -1309,7 +1423,24 @@ const handleStartCreatedBank = () => {
                 class="w-3.5 h-3.5 text-warning shrink-0"
                 aria-hidden="true"
               />
-              <p class="text-sm font-bold text-text-primary truncate">
+              <button
+                v-if="
+                  row.qCount > 0 &&
+                  row.attemptSummary.state === 'graded' &&
+                  row.attemptSummary.latestGradedAttemptId
+                "
+                type="button"
+                title="Xem điểm và đáp án"
+                class="text-sm font-bold text-text-primary hover:text-primary-text hover:underline truncate text-left cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary rounded"
+                @click="
+                  router.push(
+                    `/practice/${row.bank.id}/attempt?attempt_id=${row.attemptSummary.latestGradedAttemptId}&from=practice`,
+                  )
+                "
+              >
+                {{ row.displayTitle }}
+              </button>
+              <p v-else class="text-sm font-bold text-text-primary truncate">
                 {{ row.displayTitle }}
               </p>
             </div>
@@ -1322,8 +1453,33 @@ const handleStartCreatedBank = () => {
             </p>
           </div>
 
+          <!-- Completion Status Badge -->
+          <div class="md:w-28 shrink-0 flex md:justify-center">
+            <span
+              v-if="row.attemptSummary.state === 'graded'"
+              title="Đã hoàn thành — Nhấp vào tên bài để xem điểm và đáp án hoặc xuất kèm đáp án"
+              class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-success-container text-success border border-success-border whitespace-nowrap"
+            >
+              <CheckCircle2 class="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>Đã làm</span>
+            </span>
+            <span
+              v-else-if="row.attemptSummary.state === 'in_progress'"
+              class="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-bold bg-warning-container text-on-warning-container border border-warning-border whitespace-nowrap"
+            >
+              <Clock class="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>{{ row.attemptSummary.isGrading ? 'Đang chấm' : 'Đang làm' }}</span>
+            </span>
+            <span
+              v-else
+              class="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-semibold bg-surface-container text-text-muted border border-border whitespace-nowrap"
+            >
+              Chưa làm
+            </span>
+          </div>
+
           <!-- Question Count -->
-          <div class="md:w-16 shrink-0">
+          <div class="md:w-20 shrink-0 md:text-center">
             <span
               :class="[
                 'text-xs font-extrabold tabular-nums whitespace-nowrap',
@@ -1334,25 +1490,13 @@ const handleStartCreatedBank = () => {
             </span>
           </div>
 
-          <!-- Breakdown or Warning -->
-          <div class="md:w-56 shrink-0 min-w-0">
-            <p
-              :class="[
-                'text-xs truncate',
-                row.qCount === 0 ? 'text-error font-medium' : 'text-text-secondary',
-              ]"
-            >
-              {{ row.qCount === 0 ? 'Chưa có câu hỏi, cần sinh lại' : row.breakdownText }}
-            </p>
-          </div>
-
-          <!-- Action Buttons (Export PDF/DOCX + Start Practice with per-row spinner) -->
+          <!-- Action Buttons (Export PDF/DOCX + Start/Continue/Retry Practice) -->
           <div class="shrink-0 flex items-center gap-2 md:justify-end">
             <ExportButtons
               v-if="row.qCount > 0"
               target="bank"
               :target-id="row.bank.id"
-              :can-export-with-answers="completedBankIds.has(row.bank.id)"
+              :can-export-with-answers="row.attemptSummary.canExportWithAnswers"
               compact
             />
             <Button
@@ -1379,8 +1523,26 @@ const handleStartCreatedBank = () => {
               <template v-if="row.unlock.isLocked" #leftIcon>
                 <Lock class="w-3.5 h-3.5" />
               </template>
-              {{ row.unlock.isLocked ? 'Khóa' : 'Làm bài' }}
+              {{
+                row.unlock.isLocked
+                  ? 'Khóa'
+                  : row.attemptSummary.hasActiveAttempt
+                    ? 'Tiếp tục'
+                    : row.attemptSummary.state === 'graded'
+                      ? 'Làm lại'
+                      : 'Làm bài'
+              }}
             </Button>
+            <button
+              type="button"
+              :aria-label="`Xóa bộ đề ${row.displayTitle}`"
+              title="Xóa bộ đề"
+              :disabled="deleteBankMutation.isPending.value"
+              class="p-2 rounded-lg text-text-muted hover:text-error hover:bg-error-container/50 transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error"
+              @click="bankToDelete = { id: row.bank.id, title: row.displayTitle }"
+            >
+              <Trash2 class="w-4 h-4" aria-hidden="true" />
+            </button>
           </div>
         </div>
       </div>
@@ -1453,5 +1615,22 @@ const handleStartCreatedBank = () => {
         </div>
       </div>
     </Modal>
+
+    <!-- Xác nhận xóa bộ đề -->
+    <ConfirmDialog
+      :is-open="Boolean(bankToDelete)"
+      title="Xóa bộ đề luyện tập"
+      :description="
+        bankToDelete
+          ? `Bạn có chắc muốn xóa bộ đề &quot;${bankToDelete.title}&quot;? Toàn bộ câu hỏi và lượt làm bài gắn với bộ đề này sẽ bị xóa vĩnh viễn.`
+          : ''
+      "
+      confirm-label="Xóa bộ đề"
+      cancel-label="Hủy"
+      :is-danger="true"
+      :is-loading="deleteBankMutation.isPending.value"
+      @close="bankToDelete = null"
+      @confirm="handleConfirmDeleteBank"
+    />
   </div>
 </template>

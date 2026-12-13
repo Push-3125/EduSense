@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
+  buildBankAttemptSummaryMap,
+  EMPTY_BANK_ATTEMPT_SUMMARY,
   getCompletedBankIds,
   getExamUnlockStatus,
   type AttemptLike,
@@ -91,4 +95,119 @@ test('getCompletedBankIds counts submitted, grading, graded, and pending_regrade
   assert.equal(ids.has('ch-3'), true);
   assert.equal(ids.has('ch-4'), true);
   assert.equal(ids.has('ch-5'), true);
+});
+
+test('buildBankAttemptSummaryMap summarizes graded bestScore10, latestGradedAttemptId, active, and failed attempts accurately', () => {
+  const attempts: AttemptLike[] = [
+    // Bank 1: 2 graded attempts (one on 20-pt scale = 15/20 -> 7.5/10, newer one 6/10)
+    {
+      id: 'att-1a',
+      bank_id: 'bank-1',
+      status: 'graded',
+      total_score: 15,
+      max_score: 20,
+      graded_at: '2026-12-01T10:00:00Z',
+    },
+    {
+      id: 'att-1b',
+      bank_id: 'bank-1',
+      status: 'graded',
+      total_score: 6,
+      max_score: 10,
+      graded_at: '2026-12-02T10:00:00Z',
+    },
+    // Bank 2: submitted without total_score -> in_progress, cannot export with answers yet
+    {
+      id: 'att-2a',
+      bank_id: 'bank-2',
+      status: 'submitted',
+      total_score: null,
+      submitted_at: '2026-12-02T11:00:00Z',
+    },
+    // Bank 3: grading attempt -> in_progress + isGrading
+    {
+      id: 'att-3a',
+      bank_id: 'bank-3',
+      status: 'grading',
+      started_at: '2026-12-02T12:00:00Z',
+    },
+    // Bank 4: failed attempt only -> not_started
+    {
+      id: 'att-4a',
+      bank_id: 'bank-4',
+      status: 'failed',
+      started_at: '2026-12-02T12:00:00Z',
+    },
+    // Bank 5: has both graded and an in_progress retry -> graded + hasActiveAttempt
+    {
+      id: 'att-5a',
+      bank_id: 'bank-5',
+      status: 'graded',
+      total_score: 8,
+      max_score: 10,
+      graded_at: '2026-12-01T08:00:00Z',
+    },
+    {
+      id: 'att-5b',
+      bank_id: 'bank-5',
+      status: 'in_progress',
+      started_at: '2026-12-03T08:00:00Z',
+    },
+  ];
+
+  const map = buildBankAttemptSummaryMap(attempts);
+
+  const b1 = map.get('bank-1') ?? EMPTY_BANK_ATTEMPT_SUMMARY;
+  assert.equal(b1.state, 'graded');
+  assert.equal(b1.canExportWithAnswers, true);
+  assert.equal(b1.bestScore10, 7.5);
+  assert.equal(b1.latestGradedAttemptId, 'att-1b');
+  assert.equal(b1.hasActiveAttempt, false);
+  assert.equal(b1.gradedCount, 2);
+
+  const b2 = map.get('bank-2') ?? EMPTY_BANK_ATTEMPT_SUMMARY;
+  assert.equal(b2.state, 'in_progress');
+  assert.equal(b2.canExportWithAnswers, false);
+  assert.equal(b2.hasActiveAttempt, true);
+  assert.equal(b2.isGrading, false);
+
+  const b3 = map.get('bank-3') ?? EMPTY_BANK_ATTEMPT_SUMMARY;
+  assert.equal(b3.state, 'in_progress');
+  assert.equal(b3.canExportWithAnswers, false);
+  assert.equal(b3.isGrading, true);
+
+  const b4 = map.get('bank-4') ?? EMPTY_BANK_ATTEMPT_SUMMARY;
+  assert.equal(b4.state, 'not_started');
+  assert.equal(b4.canExportWithAnswers, false);
+
+  const b5 = map.get('bank-5') ?? EMPTY_BANK_ATTEMPT_SUMMARY;
+  assert.equal(b5.state, 'graded');
+  assert.equal(b5.canExportWithAnswers, true);
+  assert.equal(b5.hasActiveAttempt, true);
+  assert.equal(b5.latestGradedAttemptId, 'att-5a');
+
+  assert.equal(map.get('missing-bank'), undefined);
+});
+
+test('PracticePage renders completion column, status filters, and click-to-review on graded bank title', () => {
+  const practiceSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/features/practice/PracticePage.vue'),
+    'utf8',
+  );
+  assert.ok(practiceSrc.includes('buildBankAttemptSummaryMap'));
+  assert.ok(practiceSrc.includes('usePracticeAttempts({ limit: 100 })'));
+  assert.ok(practiceSrc.includes('Đã làm'));
+  assert.ok(practiceSrc.includes('Đang làm'));
+  assert.ok(practiceSrc.includes('Chưa làm'));
+  assert.ok(practiceSrc.includes('statusFilterPills'));
+  assert.ok(!practiceSrc.includes('Xem đáp án'));
+  assert.ok(!practiceSrc.includes('bestScore10.toFixed'));
+  assert.ok(practiceSrc.includes('title="Xem điểm và đáp án"'));
+  assert.ok(practiceSrc.includes('latestGradedAttemptId}&from=practice'));
+  assert.ok(practiceSrc.includes('useDeleteQuestionBank'));
+  assert.ok(practiceSrc.includes('ConfirmDialog'));
+  assert.ok(practiceSrc.includes('handleConfirmDeleteBank'));
+  assert.ok(practiceSrc.includes('listCourseFilter'));
+  assert.ok(practiceSrc.includes('courseFilteredBanks'));
+  assert.ok(practiceSrc.includes('() => route.query.course_id'));
 });

@@ -179,6 +179,21 @@ export function useSoftDeletePersonalQuestion() {
   });
 }
 
+export function useDeleteQuestionBank() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (bankId: string) => questionBanksApi.deleteQuestionBank(bankId),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['question-banks'] });
+      void queryClient.invalidateQueries({ queryKey: ['course-question-bank'] });
+      void queryClient.invalidateQueries({ queryKey: ['personal-question-bank'] });
+      void queryClient.invalidateQueries({ queryKey: ['practice', 'attempts'] });
+      void queryClient.invalidateQueries({ queryKey: ['progress'] });
+      void queryClient.invalidateQueries({ queryKey: ['courses'] });
+    },
+  });
+}
+
 export function useCreateQuizFromPersonalBank() {
   const queryClient = useQueryClient();
   return useMutation({

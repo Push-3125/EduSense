@@ -323,7 +323,7 @@ describe('T-M03 Chat Confidence Badges, Caution/Abstain Banners & Tier 4 Degrade
     );
   });
 
-  it('builds chat scope routes and wires course scope switching + conversation sync in ChatPage', () => {
+  it('builds chat scope routes and wires one-way course dropdown filtering in ChatPage', () => {
     assert.equal(buildChatScopePath('all'), '/chat');
     assert.equal(buildChatScopePath(null), '/chat');
     assert.equal(buildChatScopePath('course-123'), '/chat?course_id=course-123');
@@ -336,6 +336,16 @@ describe('T-M03 Chat Confidence Badges, Caution/Abstain Banners & Tier 4 Degrade
     assert.ok(chatPageSource.includes(':disabled="isSending"'));
     assert.ok(chatPageSource.includes('const targetPath = buildChatScopePath(selectedCourseId.value)'));
     assert.ok(chatPageSource.includes('if (activeConvId.value || route.fullPath !== targetPath)'));
-    assert.ok(chatPageSource.includes('const nextCourseId = conv.course_id || \'all\''));
+    assert.ok(chatPageSource.includes('course_id: selectedCourseId.value !== \'all\' ? selectedCourseId.value : undefined'));
+    assert.ok(chatPageSource.includes('activeDisplayCourseId'));
+    assert.ok(!chatPageSource.includes('selectedCourseId.value = nextCourseId'));
+    assert.ok(!chatPageSource.includes('const nextCourseId'));
+    assert.ok(chatPageSource.includes('Môn học đối chiếu:'));
+    assert.ok(!chatPageSource.includes('Chọn tài liệu'));
+    assert.ok(!chatPageSource.includes('Tài liệu đối chiếu:'));
+    assert.ok(!chatPageSource.includes('last_message_preview'));
+    assert.ok(!chatPageSource.includes('Hỏi đáp đa môn'));
+    assert.ok(!chatPageSource.includes('Enter để gửi'));
+    assert.ok(chatPageSource.includes('<textarea') && chatPageSource.includes('resizeTextarea'));
   });
 });

@@ -89,6 +89,55 @@ export function formatChapterBankDisplayTitle(
   return `Chương ${bank.chapter_index}: Phiên bản ${ver}`;
 }
 
+function getCreatedAtMs(createdAt?: string): number {
+  if (!createdAt) return 0;
+  const ms = new Date(createdAt).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Select only the latest version per chapter_index for chapter-scoped quiz banks.
+ * Preserves any chapter bank without chapter_index and sorts ascending by chapter_index.
+ */
+export function selectLatestChapterBanks<T extends ChapterBankSummary>(
+  banks: T[],
+  versionMap?: Map<string, number>,
+): T[] {
+  const latestByChapter = new Map<number, T>();
+  const unindexed: T[] = [];
+
+  for (const bank of banks) {
+    const isChapter = bank.preset_type === 'chapter_review' || bank.bank_type === 'chapter';
+    if (!isChapter) continue;
+
+    if (bank.chapter_index == null) {
+      unindexed.push(bank);
+      continue;
+    }
+
+    const existing = latestByChapter.get(bank.chapter_index);
+    if (!existing) {
+      latestByChapter.set(bank.chapter_index, bank);
+      continue;
+    }
+
+    const currentVer = versionMap?.get(bank.id) ?? extractBankVersionNumber(bank.name) ?? 0;
+    const existingVer = versionMap?.get(existing.id) ?? extractBankVersionNumber(existing.name) ?? 0;
+    if (
+      currentVer > existingVer ||
+      (currentVer === existingVer && getCreatedAtMs(bank.created_at) > getCreatedAtMs(existing.created_at))
+    ) {
+      latestByChapter.set(bank.chapter_index, bank);
+    }
+  }
+
+  const sortedIndexed = [...latestByChapter.entries()]
+    .sort(([idxA], [idxB]) => idxA - idxB)
+    .map(([, bank]) => bank);
+
+  return [...sortedIndexed, ...unindexed];
+}
+
 export interface ChapterAttemptSummary {
   id: string;
   bank_id: string;

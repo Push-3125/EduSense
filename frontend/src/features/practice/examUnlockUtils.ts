@@ -9,9 +9,130 @@ export interface ExamUnlockStatus {
 }
 
 export interface AttemptLike {
+  id?: string | null;
   bank_id?: string | null;
   question_bank_id?: string | null;
   status?: string | null;
+  total_score?: number | null;
+  max_score?: number | null;
+  started_at?: string | null;
+  submitted_at?: string | null;
+  graded_at?: string | null;
+}
+
+export type BankCompletionState = 'graded' | 'in_progress' | 'not_started';
+
+export interface BankAttemptSummary {
+  state: BankCompletionState;
+  canExportWithAnswers: boolean;
+  hasActiveAttempt: boolean;
+  isGrading: boolean;
+  bestScore10: number | null;
+  latestGradedAttemptId: string | null;
+  gradedCount: number;
+}
+
+export const EMPTY_BANK_ATTEMPT_SUMMARY: BankAttemptSummary = {
+  state: 'not_started',
+  canExportWithAnswers: false,
+  hasActiveAttempt: false,
+  isGrading: false,
+  bestScore10: null,
+  latestGradedAttemptId: null,
+  gradedCount: 0,
+};
+
+function parseTimestampMs(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = new Date(iso).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function buildBankAttemptSummaryMap(
+  attempts: AttemptLike[] | undefined | null,
+): Map<string, BankAttemptSummary> {
+  const grouped = new Map<string, AttemptLike[]>();
+  if (Array.isArray(attempts)) {
+    for (const attempt of attempts) {
+      const bankId = attempt?.bank_id ?? attempt?.question_bank_id;
+      if (!bankId) continue;
+      const list = grouped.get(bankId) ?? [];
+      list.push(attempt);
+      grouped.set(bankId, list);
+    }
+  }
+
+  const summaries = new Map<string, BankAttemptSummary>();
+  for (const [bankId, list] of grouped.entries()) {
+    const gradedAttempts = list.filter(
+      (a) =>
+        (a.status === 'graded' || a.status === 'submitted') &&
+        a.total_score != null,
+    );
+    const activeAttempts = list.filter(
+      (a) =>
+        a.status === 'in_progress' ||
+        a.status === 'grading' ||
+        a.status === 'pending_regrade' ||
+        (a.status === 'submitted' && a.total_score == null),
+    );
+    const isGrading = list.some(
+      (a) => a.status === 'grading' || a.status === 'pending_regrade',
+    );
+    const hasActiveInProgressOrGrading = list.some(
+      (a) => a.status === 'in_progress' || a.status === 'grading',
+    );
+
+    if (gradedAttempts.length > 0) {
+      let bestScore10: number | null = null;
+      let latestAttempt: AttemptLike | null = null;
+      let latestTime = -1;
+
+      for (const a of gradedAttempts) {
+        const score = Number(a.total_score);
+        if (Number.isFinite(score)) {
+          const max = a.max_score != null ? Number(a.max_score) : 10;
+          const normalized = max > 0 ? (score / max) * 10 : score;
+          if (bestScore10 === null || normalized > bestScore10) {
+            bestScore10 = normalized;
+          }
+        }
+        const ts = parseTimestampMs(a.graded_at ?? a.submitted_at ?? a.started_at);
+        if (latestAttempt === null || ts >= latestTime) {
+          latestAttempt = a;
+          latestTime = ts;
+        }
+      }
+
+      summaries.set(bankId, {
+        state: 'graded',
+        canExportWithAnswers: true,
+        hasActiveAttempt: hasActiveInProgressOrGrading,
+        isGrading,
+        bestScore10,
+        latestGradedAttemptId: latestAttempt?.id ?? null,
+        gradedCount: gradedAttempts.length,
+      });
+      continue;
+    }
+
+    if (activeAttempts.length > 0) {
+      summaries.set(bankId, {
+        state: 'in_progress',
+        canExportWithAnswers: false,
+        hasActiveAttempt: true,
+        isGrading,
+        bestScore10: null,
+        latestGradedAttemptId: null,
+        gradedCount: 0,
+      });
+      continue;
+    }
+
+    summaries.set(bankId, { ...EMPTY_BANK_ATTEMPT_SUMMARY });
+  }
+
+  return summaries;
 }
 
 export interface ChapterUnlockLike {
