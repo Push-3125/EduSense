@@ -179,7 +179,17 @@ const openCreateModal = () => {
 const handleSubmitExam = () => {
   if (!formTitle.value.trim() || !formExamAt.value) return;
 
-  const examIso = new Date(formExamAt.value).toISOString();
+  const parsedExamAt = new Date(formExamAt.value);
+  if (Number.isNaN(parsedExamAt.getTime())) {
+    uiStore.addToast({
+      title: 'Ngày & giờ thi không hợp lệ',
+      description: 'Vui lòng nhập đầy đủ ngày, tháng, năm và giờ thi.',
+      variant: 'warning',
+    });
+    return;
+  }
+
+  const examIso = parsedExamAt.toISOString();
   const targetCourseId = formCourseId.value || courses.value[0]?.id;
   if (!targetCourseId) {
     uiStore.addToast({
@@ -442,13 +452,16 @@ const handleSubmitExam = () => {
           required
         />
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <Input
-            v-model="formExamAt"
-            label="Ngày & Giờ thi *"
-            type="datetime-local"
-            required
-          />
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div class="sm:col-span-2">
+            <Input
+              v-model="formExamAt"
+              label="Ngày & Giờ thi *"
+              type="datetime-local"
+              step="60"
+              required
+            />
+          </div>
           <Input
             :model-value="String(formDuration)"
             label="Thời lượng (phút)"

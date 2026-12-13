@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useId } from 'vue';
+import { computed, onMounted, ref, useAttrs, useId, useSlots, watch } from 'vue';
 
 defineOptions({
   inheritAttrs: false,
@@ -20,8 +20,60 @@ const props = withDefaults(
   },
 );
 
+const attrs = useAttrs();
+const slots = useSlots();
 const generatedId = useId();
 const inputId = props.id ?? generatedId;
+const temporalInputRef = ref<HTMLInputElement | null>(null);
+
+const isTemporalInput = computed(() => {
+  const typeAttr = String(attrs.type ?? '').toLowerCase();
+  return typeAttr === 'datetime-local' || typeAttr === 'date' || typeAttr === 'time';
+});
+
+const inputClasses = computed(
+  () =>
+    `w-full min-h-[42px] rounded-xl bg-surface border px-3.5 py-2 text-sm text-text-primary placeholder:text-text-muted transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary disabled:bg-disabled-bg disabled:text-disabled-on disabled:cursor-not-allowed ${
+      slots.leftIcon ? 'pl-10' : ''
+    } ${props.error ? 'border-error' : 'border-outline'} ${props.className}`,
+);
+
+const syncTemporalElement = (val: string | number) => {
+  const el = temporalInputRef.value;
+  if (!el) return;
+  const next = String(val ?? '');
+  // Avoid wiping out browser's in-progress segment typing while user is editing
+  if (typeof document !== 'undefined' && document.activeElement === el && next === '') {
+    return;
+  }
+  if (el.value !== next) {
+    el.value = next;
+  }
+};
+
+onMounted(() => {
+  if (isTemporalInput.value) {
+    syncTemporalElement(model.value);
+  }
+});
+
+watch(model, (val) => {
+  if (isTemporalInput.value) {
+    syncTemporalElement(val);
+  }
+});
+
+const handleTemporalInput = (event: Event) => {
+  const target = event.target as HTMLInputElement;
+  if (target.value !== '') {
+    model.value = target.value;
+  }
+};
+
+const handleTemporalChange = (event: Event) => {
+  const target = event.target as HTMLInputElement;
+  model.value = target.value;
+};
 </script>
 
 <template>
@@ -37,13 +89,23 @@ const inputId = props.id ?? generatedId;
         <slot name="leftIcon" />
       </span>
       <input
+        v-if="isTemporalInput"
+        :id="inputId"
+        ref="temporalInputRef"
+        :aria-invalid="Boolean(error)"
+        :aria-describedby="error ? `${inputId}-error` : undefined"
+        :class="inputClasses"
+        v-bind="$attrs"
+        @input="handleTemporalInput"
+        @change="handleTemporalChange"
+      />
+      <input
+        v-else
         :id="inputId"
         v-model="model"
         :aria-invalid="Boolean(error)"
         :aria-describedby="error ? `${inputId}-error` : undefined"
-        :class="`w-full min-h-[42px] rounded-xl bg-surface border px-3.5 py-2 text-sm text-text-primary placeholder:text-text-muted transition-colors focus:outline-none focus:ring-2 focus:ring-primary focus:border-primary disabled:bg-disabled-bg disabled:text-disabled-on disabled:cursor-not-allowed ${
-          $slots.leftIcon ? 'pl-10' : ''
-        } ${error ? 'border-error' : 'border-outline'} ${className}`"
+        :class="inputClasses"
         v-bind="$attrs"
       />
     </div>

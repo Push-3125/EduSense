@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { nextTick, onUnmounted, ref, watch } from 'vue';
 import { Download, FileSpreadsheet, FileText } from 'lucide-vue-next';
 import Button from '../../../components/ui/Button.vue';
 import { exportPracticeAttempt } from '../../../api/practice';
@@ -24,6 +24,70 @@ const props = withDefaults(
 const uiStore = useUIStore();
 const isMenuOpen = ref(false);
 const activeActionKey = ref<string | null>(null);
+const triggerWrapperRef = ref<HTMLElement | null>(null);
+const menuRef = ref<HTMLElement | null>(null);
+const menuStyle = ref<Record<string, string>>({});
+
+const updateMenuPosition = () => {
+  const triggerEl = triggerWrapperRef.value;
+  if (!triggerEl || typeof window === 'undefined') return;
+  const rect = triggerEl.getBoundingClientRect();
+  const menuWidth = menuRef.value?.offsetWidth || 240;
+  const menuHeight = menuRef.value?.offsetHeight || 220;
+  const margin = 8;
+  const gap = 6;
+
+  let left = rect.right - menuWidth;
+  left = Math.max(margin, Math.min(left, window.innerWidth - menuWidth - margin));
+
+  const spaceBelow = window.innerHeight - rect.bottom - margin;
+  const spaceAbove = rect.top - margin;
+  const openUpward = spaceBelow < menuHeight && spaceAbove > spaceBelow;
+
+  const top = openUpward
+    ? Math.max(margin, rect.top - menuHeight - gap)
+    : Math.min(window.innerHeight - menuHeight - margin, rect.bottom + gap);
+
+  menuStyle.value = {
+    top: `${Math.round(top)}px`,
+    left: `${Math.round(left)}px`,
+  };
+};
+
+const handleEscape = (e: KeyboardEvent) => {
+  if (e.key === 'Escape') {
+    isMenuOpen.value = false;
+  }
+};
+
+const handleViewportChange = () => {
+  if (isMenuOpen.value) {
+    updateMenuPosition();
+  }
+};
+
+watch(isMenuOpen, async (open) => {
+  if (typeof window === 'undefined') return;
+  if (open) {
+    updateMenuPosition();
+    await nextTick();
+    updateMenuPosition();
+    window.addEventListener('resize', handleViewportChange);
+    window.addEventListener('scroll', handleViewportChange, true);
+    window.addEventListener('keydown', handleEscape);
+  } else {
+    window.removeEventListener('resize', handleViewportChange);
+    window.removeEventListener('scroll', handleViewportChange, true);
+    window.removeEventListener('keydown', handleEscape);
+  }
+});
+
+onUnmounted(() => {
+  if (typeof window === 'undefined') return;
+  window.removeEventListener('resize', handleViewportChange);
+  window.removeEventListener('scroll', handleViewportChange, true);
+  window.removeEventListener('keydown', handleEscape);
+});
 
 const triggerExport = async (
   fmt: 'pdf' | 'docx',
@@ -90,7 +154,7 @@ const triggerExport = async (
   </div>
 
   <!-- Question Bank Mode: Dropdown menu with PDF/DOCX × questions_only / with_answers -->
-  <div v-else class="relative inline-block">
+  <div v-else ref="triggerWrapperRef" class="relative inline-block">
     <Button
       type="button"
       variant="outline"
@@ -113,18 +177,21 @@ const triggerExport = async (
       <span>{{ compact ? 'Xuất' : 'Xuất đề' }}</span>
     </Button>
 
-    <div
-      v-if="isMenuOpen"
-      class="fixed inset-0 z-30"
-      aria-hidden="true"
-      @click="isMenuOpen = false"
-    />
+    <Teleport to="body">
+      <div
+        v-if="isMenuOpen"
+        class="fixed inset-0 z-[70]"
+        aria-hidden="true"
+        @click="isMenuOpen = false"
+      />
 
-    <div
-      v-if="isMenuOpen"
-      role="menu"
-      class="absolute right-0 mt-1.5 w-60 rounded-xl border border-border bg-surface shadow-lg py-1.5 z-40 text-xs"
-    >
+      <div
+        v-if="isMenuOpen"
+        ref="menuRef"
+        role="menu"
+        :style="menuStyle"
+        class="fixed z-[80] w-60 rounded-xl border border-border bg-surface shadow-lg py-1.5 text-xs"
+      >
       <p class="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-text-muted">
         Chỉ đề bài (tự làm)
       </p>
@@ -181,6 +248,7 @@ const triggerExport = async (
         <FileSpreadsheet class="w-3.5 h-3.5 text-primary-text shrink-0" aria-hidden="true" />
         <span>Tải DOCX — Kèm đáp án</span>
       </button>
-    </div>
+      </div>
+    </Teleport>
   </div>
 </template>
