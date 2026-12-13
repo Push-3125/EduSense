@@ -71,6 +71,11 @@ VALID_COURSE_SCOPE_MODES: set[str] = {
     "document_outline",
 }
 
+_PROTECTED_CHAPTER_SOURCE_MODES: frozenset[str] = frozenset({
+    "textbook_toc",
+    "lecture_1to1",
+})
+
 _RELEASE_LOCK_LUA = """
 if redis.call('GET', KEYS[1]) == ARGV[1] then
     return redis.call('DEL', KEYS[1])
@@ -619,49 +624,63 @@ class CourseSummaryService:
         # Sync chapters ONLY for document_outline when course_chapters has no chapters yet,
         # and NEVER overwrite manually edited chapters (YC 1 / QĐ #8 Phương án A)!
         if self.chapter_repo is not None and clean_scope == "document_outline" and not existing_chapters:
-            for pos, chap in enumerate(chapters_data, start=1):
-                chap_idx = int(chap.get("chapter_index") or pos)
-                existing_ch = await self.chapter_repo.get_by_course_and_index(
-                    course_id=course_id, chapter_index=chap_idx, user_id=user_id
+            latest_chapters = await self.chapter_repo.list_by_course(
+                course_id=course_id, user_id=user_id
+            )
+            if any(
+                getattr(ch, "source_mode", None) in _PROTECTED_CHAPTER_SOURCE_MODES
+                for ch in latest_chapters
+            ):
+                logger.info(
+                    "Skipping course summary chapter sync for course %s: found %d committed "
+                    "chapter(s) with textbook_toc/lecture_1to1 source_mode.",
+                    course_id,
+                    len(latest_chapters),
                 )
-                if existing_ch is not None and (
-                    bool(getattr(existing_ch, "is_edited", False))
-                    or (existing_ch.status == "ready" and (existing_ch.detailed_summary or "").strip())
-                ):
-                    continue
-                chap_title = str(chap.get("title") or f"Chương {chap_idx}")
-                chap_desc = str(chap.get("description") or "")
-                chap_topics = list(chap.get("key_topics") or [])
-                chap_concepts = [
-                    {
-                        "concept": c.get("concept", ""),
-                        "definition": c.get("definition", ""),
-                        "chapter_index": chap_idx,
-                    }
-                    for c in concepts_data
-                    if int(c.get("chapter_index") or 1) == chap_idx
-                ]
-                await self.chapter_repo.upsert_chapter(
-                    course_id=course_id,
-                    user_id=user_id,
-                    chapter_index=chap_idx,
-                    title=chap_title,
-                    source_document_id=(
-                        existing_ch.source_document_id
-                        if existing_ch and existing_ch.source_document_id
-                        else (source_doc_ids[0] if source_doc_ids else None)
-                    ),
-                    short_description=chap_desc,
-                    detailed_summary=existing_ch.detailed_summary if existing_ch else "",
-                    key_topics=chap_topics,
-                    key_concepts=chap_concepts,
-                    start_page=existing_ch.start_page if existing_ch else None,
-                    end_page=existing_ch.end_page if existing_ch else None,
-                    start_chunk_index=existing_ch.start_chunk_index if existing_ch else None,
-                    end_chunk_index=existing_ch.end_chunk_index if existing_ch else None,
-                    source_mode=existing_ch.source_mode if existing_ch else "lecture_1to1",
-                    status=existing_ch.status if existing_ch else "pending",
-                )
+            else:
+                for pos, chap in enumerate(chapters_data, start=1):
+                    chap_idx = int(chap.get("chapter_index") or pos)
+                    existing_ch = await self.chapter_repo.get_by_course_and_index(
+                        course_id=course_id, chapter_index=chap_idx, user_id=user_id
+                    )
+                    if existing_ch is not None and (
+                        bool(getattr(existing_ch, "is_edited", False))
+                        or (existing_ch.status == "ready" and (existing_ch.detailed_summary or "").strip())
+                    ):
+                        continue
+                    chap_title = str(chap.get("title") or f"Chương {chap_idx}")
+                    chap_desc = str(chap.get("description") or "")
+                    chap_topics = list(chap.get("key_topics") or [])
+                    chap_concepts = [
+                        {
+                            "concept": c.get("concept", ""),
+                            "definition": c.get("definition", ""),
+                            "chapter_index": chap_idx,
+                        }
+                        for c in concepts_data
+                        if int(c.get("chapter_index") or 1) == chap_idx
+                    ]
+                    await self.chapter_repo.upsert_chapter(
+                        course_id=course_id,
+                        user_id=user_id,
+                        chapter_index=chap_idx,
+                        title=chap_title,
+                        source_document_id=(
+                            existing_ch.source_document_id
+                            if existing_ch and existing_ch.source_document_id
+                            else (source_doc_ids[0] if source_doc_ids else None)
+                        ),
+                        short_description=chap_desc,
+                        detailed_summary=existing_ch.detailed_summary if existing_ch else "",
+                        key_topics=chap_topics,
+                        key_concepts=chap_concepts,
+                        start_page=existing_ch.start_page if existing_ch else None,
+                        end_page=existing_ch.end_page if existing_ch else None,
+                        start_chunk_index=existing_ch.start_chunk_index if existing_ch else None,
+                        end_chunk_index=existing_ch.end_chunk_index if existing_ch else None,
+                        source_mode=existing_ch.source_mode if existing_ch else "lecture_1to1",
+                        status=existing_ch.status if existing_ch else "pending",
+                    )
 
         await self.usage_logger.log_ai_call(
             user_id=user_id,

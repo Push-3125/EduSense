@@ -166,6 +166,265 @@ async def test_course_summary_preserves_existing_chapters_and_never_creates_phan
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_mode", ["textbook_toc", "lecture_1to1"])
+async def test_course_summary_race_skips_chapter_sync_when_worker_commits_chapters(
+    caplog: pytest.LogCaptureFixture,
+    source_mode: str,
+) -> None:
+    """Reproduce worker/summary race: existing_chapters is empty at start, worker commits 6 chapters
+    before sync -> sync re-reads course_chapters, skips all chapter upserts, preserves all 6 chapters,
+    and still saves overview."""
+    course_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    course = SimpleNamespace(
+        id=course_id, user_id=user_id, name="Tư tưởng Hồ Chí Minh", has_syllabus=False, syllabus_clos=None
+    )
+    doc = SimpleNamespace(id=doc_id, title="POS361.docx", original_file_name="POS361.docx", created_at=now)
+    chunks = [SimpleNamespace(id=uuid.uuid4(), content="Mở đầu và mục tiêu chung của môn học.")]
+
+    course_repo = AsyncMock()
+    course_repo.get_by_id.return_value = course
+
+    doc_repo = AsyncMock()
+    doc_repo.list_documents.return_value = ([doc], 1)
+
+    chunk_repo = AsyncMock()
+    chunk_repo.get_text_chunks_by_document.return_value = chunks
+
+    summary_repo = AsyncMock()
+    summary_repo.get_by_course_id.return_value = None
+    summary_repo.upsert_summary.return_value = SimpleNamespace(
+        id=uuid.uuid4(),
+        course_id=course_id,
+        user_id=user_id,
+        overview="Tổng quan phần mở đầu",
+        chapters=[],
+        key_concepts=[],
+        source_document_ids=[doc_id],
+        model_name="deepseek-flash",
+        status="completed",
+        created_at=now,
+        updated_at=now,
+    )
+
+    stored_chapters: dict[int, SimpleNamespace] = {}
+    upsert_calls: list[dict[str, object]] = []
+
+    class _RaceChapterRepo:
+        async def list_by_course(self, course_id: uuid.UUID, user_id: uuid.UUID) -> list[SimpleNamespace]:
+            return [stored_chapters[i] for i in sorted(stored_chapters)]
+
+        async def get_by_course_and_index(
+            self, course_id: uuid.UUID, chapter_index: int, user_id: uuid.UUID
+        ) -> SimpleNamespace | None:
+            return stored_chapters.get(chapter_index)
+
+        async def upsert_chapter(self, **kwargs: object) -> SimpleNamespace:
+            upsert_calls.append(kwargs)
+            idx = int(kwargs["chapter_index"])  # type: ignore[arg-type]
+            existing = stored_chapters.get(idx)
+            updated = SimpleNamespace(
+                id=existing.id if existing else uuid.uuid4(),
+                chapter_index=idx,
+                title=kwargs["title"],
+                short_description=kwargs["short_description"],
+                detailed_summary=kwargs["detailed_summary"],
+                key_topics=kwargs["key_topics"],
+                key_concepts=kwargs["key_concepts"],
+                source_document_id=kwargs["source_document_id"],
+                start_page=kwargs["start_page"],
+                end_page=kwargs["end_page"],
+                start_chunk_index=kwargs["start_chunk_index"],
+                end_chunk_index=kwargs["end_chunk_index"],
+                source_mode=kwargs["source_mode"],
+                status=kwargs["status"],
+                is_edited=False,
+            )
+            stored_chapters[idx] = updated
+            return updated
+
+    chapter_repo = _RaceChapterRepo()
+
+    @asynccontextmanager
+    async def _fake_reserve(**_kwargs: object):
+        yield SimpleNamespace(remaining=5)
+
+    quota_service = MagicMock()
+    quota_service.reserve = _fake_reserve
+
+    worker_titles = [
+        "CHƯƠNG 1: KHÁI NIỆM, ĐỐI TƯỢNG, PHƯƠNG PHÁP NGHIÊN CỨU",
+        "CHƯƠNG 2: CƠ SỞ, QUÁ TRÌNH HÌNH THÀNH VÀ PHÁT TRIỂN",
+        "CHƯƠNG 3: ĐỘC LẬP DÂN TỘC VÀ CHỦ NGHĨA XÃ HỘI",
+        "CHƯƠNG 4: ĐẢNG CỘNG SẢN VIỆT NAM VÀ NHÀ NƯỚC",
+        "CHƯƠNG 5: ĐẠI ĐOÀN KẾT TOÀN DÂN TỘC",
+        "CHƯƠNG 6: VĂN HÓA, ĐẠO ĐỨC, CON NGƯỜI",
+    ]
+
+    async def _llm_with_concurrent_worker_commit(**_kwargs: object) -> GeneratedCourseSummary:
+        # Simulate worker committing 6 chapters while POST /summary is waiting on LLM
+        for i, title in enumerate(worker_titles, start=1):
+            stored_chapters[i] = SimpleNamespace(
+                id=uuid.uuid4(),
+                chapter_index=i,
+                title=title,
+                short_description="",
+                detailed_summary="",
+                key_topics=[],
+                key_concepts=[],
+                source_document_id=doc_id,
+                start_page=i + 3,
+                end_page=i + 3,
+                start_chunk_index=(i - 1) * 10,
+                end_chunk_index=i * 10 - 1,
+                source_mode=source_mode,
+                status="pending",
+                is_edited=False,
+            )
+        return GeneratedCourseSummary(
+            overview="Tổng quan phần mở đầu",
+            chapters=[
+                ChapterItem(
+                    chapter_index=1,
+                    title="Mục tiêu chung của môn học",
+                    description="Mô tả mục tiêu chung sai lệch",
+                    key_topics=["Mục tiêu"],
+                ),
+                ChapterItem(
+                    chapter_index=2,
+                    title="Phương pháp dạy học môn học",
+                    description="Mô tả phương pháp dạy học sai lệch",
+                    key_topics=["Phương pháp"],
+                ),
+            ],
+            key_concepts=[],
+        )
+
+    gemini_adapter = MagicMock()
+    gemini_adapter.model = "deepseek-flash"
+    gemini_adapter.agenerate_structured = AsyncMock(side_effect=_llm_with_concurrent_worker_commit)
+
+    sanitizer = MagicMock()
+    sanitizer.sanitize_document_context.side_effect = lambda text, **kwargs: text
+    sanitizer.build_isolated_prompt.return_value = SimpleNamespace(
+        user_content="prompt", system_instruction="sys"
+    )
+
+    service = CourseSummaryService(
+        course_repo=course_repo,
+        document_repo=doc_repo,
+        chunk_repo=chunk_repo,
+        summary_repo=summary_repo,
+        gemini_adapter=gemini_adapter,
+        usage_logger=AsyncMock(),
+        quota_service=quota_service,
+        sanitizer=sanitizer,
+        chapter_repo=chapter_repo,  # type: ignore[arg-type]
+    )
+
+    with caplog.at_level("INFO", logger="app.services.course_summary_service"):
+        await service.generate_or_update_summary(
+            user_id=user_id,
+            course_id=course_id,
+            force_refresh=True,
+            summary_scope_mode="document_outline",
+        )
+
+    assert upsert_calls == []
+    assert [stored_chapters[i].title for i in range(1, 7)] == worker_titles
+    assert [stored_chapters[i].short_description for i in range(1, 7)] == [""] * 6
+    assert [stored_chapters[i].key_topics for i in range(1, 7)] == [[] for _ in range(6)]
+    summary_repo.upsert_summary.assert_awaited_once()
+    assert summary_repo.upsert_summary.await_args.kwargs["overview"] == "Tổng quan phần mở đầu"
+    assert any("skip" in rec.message.lower() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_course_summary_still_syncs_chapters_when_course_has_no_chapters_before_sync() -> None:
+    """When course_chapters remains empty through sync, document_outline still upserts chapters."""
+    course_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+    doc_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    course = SimpleNamespace(id=course_id, user_id=user_id, name="OS", has_syllabus=False, syllabus_clos=None)
+    doc = SimpleNamespace(id=doc_id, title="Notes.pdf", original_file_name="notes.pdf", created_at=now)
+    chunks = [SimpleNamespace(id=uuid.uuid4(), content="Intro to operating systems.")]
+
+    course_repo = AsyncMock()
+    course_repo.get_by_id.return_value = course
+    doc_repo = AsyncMock()
+    doc_repo.list_documents.return_value = ([doc], 1)
+    chunk_repo = AsyncMock()
+    chunk_repo.get_text_chunks_by_document.return_value = chunks
+    summary_repo = AsyncMock()
+    summary_repo.get_by_course_id.return_value = None
+    summary_repo.upsert_summary.return_value = SimpleNamespace(
+        id=uuid.uuid4(),
+        course_id=course_id,
+        user_id=user_id,
+        overview="Tổng quan OS",
+        chapters=[],
+        key_concepts=[],
+        source_document_ids=[doc_id],
+        model_name="deepseek-flash",
+        status="completed",
+        created_at=now,
+        updated_at=now,
+    )
+    chapter_repo = AsyncMock()
+    chapter_repo.list_by_course.return_value = []
+    chapter_repo.get_by_course_and_index.return_value = None
+
+    @asynccontextmanager
+    async def _fake_reserve(**_kwargs: object):
+        yield SimpleNamespace(remaining=5)
+
+    quota_service = MagicMock()
+    quota_service.reserve = _fake_reserve
+
+    gemini_adapter = MagicMock()
+    gemini_adapter.model = "deepseek-flash"
+    gemini_adapter.agenerate_structured = AsyncMock(
+        return_value=GeneratedCourseSummary(
+            overview="Tổng quan OS",
+            chapters=[ChapterItem(chapter_index=1, title="Giới thiệu OS", description="Desc", key_topics=[])],
+            key_concepts=[],
+        )
+    )
+    sanitizer = MagicMock()
+    sanitizer.sanitize_document_context.side_effect = lambda text, **kwargs: text
+    sanitizer.build_isolated_prompt.return_value = SimpleNamespace(
+        user_content="prompt", system_instruction="sys"
+    )
+
+    service = CourseSummaryService(
+        course_repo=course_repo,
+        document_repo=doc_repo,
+        chunk_repo=chunk_repo,
+        summary_repo=summary_repo,
+        gemini_adapter=gemini_adapter,
+        usage_logger=AsyncMock(),
+        quota_service=quota_service,
+        sanitizer=sanitizer,
+        chapter_repo=chapter_repo,
+    )
+
+    await service.generate_or_update_summary(
+        user_id=user_id,
+        course_id=course_id,
+        force_refresh=True,
+        summary_scope_mode="document_outline",
+    )
+
+    chapter_repo.upsert_chapter.assert_awaited_once()
+    assert chapter_repo.upsert_chapter.await_args.kwargs["title"] == "Giới thiệu OS"
+
+
+@pytest.mark.asyncio
 async def test_question_bank_filtering_hides_failed_and_zero_count() -> None:
     """QuestionGenerationService.list_banks filters out FAILED and 0-question banks."""
     now = datetime.now(UTC)
