@@ -284,6 +284,7 @@ class DocumentRepository:
             "embedding_model",
             "embedding_dimension",
             "processing_error_code",
+            "chapters_processed_at",
             "document_role",
             "notebook_source_id",
             "notebook_sync_status",

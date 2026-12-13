@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import and_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # Ensure backend root is on sys.path when executed directly as `python scripts/backfill_chapter_links.py`
@@ -57,26 +57,44 @@ class BackfillReport:
     courses_scanned: int = 0
     chunks_updated: int = 0
     chunks_skipped_overlap: int = 0
+    chunks_resolved_overlap: int = 0
     question_banks_updated: int = 0
     question_banks_skipped: int = 0
     vacuum_executed: bool = False
     elapsed_seconds: float = 0.0
     overlapping_ranges: list[dict[str, Any]] = field(default_factory=list)
+    partially_overlapped_chapters: list[dict[str, Any]] = field(default_factory=list)
     ambiguous_unbounded_docs: list[dict[str, Any]] = field(default_factory=list)
     unmatched_question_banks: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _detect_overlapping_ranges(
+def _chapter_precedence_key(ch: CourseChapter) -> tuple[int, int, str]:
+    """Rank overlapping chapters deterministically: narrower span first, then smaller chapter_index, then UUID."""
+    span = int(ch.end_chunk_index or 0) - int(ch.start_chunk_index or 0)
+    return (span, int(ch.chapter_index), str(ch.id))
+
+
+def _resolve_overlapping_ranges(
     chapters: list[CourseChapter],
-) -> tuple[list[dict[str, Any]], dict[uuid.UUID, set[int]]]:
-    """Identify overlapping [start_chunk_index, end_chunk_index] ranges within each document."""
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[uuid.UUID, dict[uuid.UUID, set[int]]],
+    dict[uuid.UUID, set[int]],
+]:
+    """Detect and deterministically resolve overlapping chunk ranges within each document.
+
+    Precedence per chunk_index: narrower range (end - start) wins; ties break by smaller chapter_index, then id.
+    """
     by_doc: dict[uuid.UUID, list[CourseChapter]] = defaultdict(list)
     for ch in chapters:
         if ch.source_document_id is not None:
             by_doc[ch.source_document_id].append(ch)
 
     overlaps: list[dict[str, Any]] = []
-    ambiguous_indices: dict[uuid.UUID, set[int]] = defaultdict(set)
+    partial_reports: list[dict[str, Any]] = []
+    owned_indices_by_doc: dict[uuid.UUID, dict[uuid.UUID, set[int]]] = {}
+    overlapped_indices_by_doc: dict[uuid.UUID, set[int]] = defaultdict(set)
 
     for doc_id, doc_chapters in by_doc.items():
         bounded = [
@@ -84,13 +102,42 @@ def _detect_overlapping_ranges(
             for ch in doc_chapters
             if ch.start_chunk_index is not None and ch.end_chunk_index is not None
         ]
+        if not bounded:
+            continue
+
         bounded.sort(
             key=lambda c: (
                 int(c.start_chunk_index or 0),
                 int(c.end_chunk_index or 0),
+                int(c.chapter_index),
                 str(c.id),
             )
         )
+
+        # Build candidate chapter list per chunk_index
+        candidates_by_idx: dict[int, list[CourseChapter]] = defaultdict(list)
+        for ch in bounded:
+            sc = int(ch.start_chunk_index or 0)
+            ec = int(ch.end_chunk_index or 0)
+            for cidx in range(sc, ec + 1):
+                candidates_by_idx[cidx].append(ch)
+
+        doc_owned: dict[uuid.UUID, set[int]] = {ch.id: set() for ch in bounded}
+        won_overlap_by_ch: dict[uuid.UUID, list[int]] = defaultdict(list)
+        lost_overlap_by_ch: dict[uuid.UUID, list[int]] = defaultdict(list)
+
+        for cidx, candidates in sorted(candidates_by_idx.items()):
+            candidates_sorted = sorted(candidates, key=_chapter_precedence_key)
+            winner = candidates_sorted[0]
+            doc_owned[winner.id].add(cidx)
+            if len(candidates_sorted) > 1:
+                overlapped_indices_by_doc[doc_id].add(cidx)
+                won_overlap_by_ch[winner.id].append(cidx)
+                for loser in candidates_sorted[1:]:
+                    lost_overlap_by_ch[loser.id].append(cidx)
+
+        owned_indices_by_doc[doc_id] = doc_owned
+
         for i in range(len(bounded)):
             a = bounded[i]
             a_start = int(a.start_chunk_index or 0)
@@ -102,6 +149,7 @@ def _detect_overlapping_ranges(
                 if b_start <= a_end and a_start <= b_end:
                     ov_start = max(a_start, b_start)
                     ov_end = min(a_end, b_end)
+                    winner = min(a, b, key=_chapter_precedence_key)
                     overlaps.append(
                         {
                             "course_id": str(a.course_id),
@@ -112,20 +160,49 @@ def _detect_overlapping_ranges(
                             "chapter_b_index": b.chapter_index,
                             "overlap_start": ov_start,
                             "overlap_end": ov_end,
+                            "winner_chapter_id": str(winner.id),
+                            "winner_chapter_index": winner.chapter_index,
                         }
                     )
                     logger.warning(
-                        "Overlapping chunk range [%d..%d] between chapters %s and %s on doc %s; "
-                        "skipping ambiguous indices.",
+                        "Overlapping chunk range [%d..%d] between chapters %s (#%s) and %s (#%s) on doc %s; "
+                        "deterministic winner=#%s (%s).",
                         ov_start,
                         ov_end,
                         a.id,
+                        a.chapter_index,
                         b.id,
+                        b.chapter_index,
                         doc_id,
+                        winner.chapter_index,
+                        winner.id,
                     )
-                    ambiguous_indices[doc_id].update(range(ov_start, ov_end + 1))
 
-    return overlaps, ambiguous_indices
+        for ch in bounded:
+            won_list = won_overlap_by_ch.get(ch.id, [])
+            lost_list = lost_overlap_by_ch.get(ch.id, [])
+            if not won_list and not lost_list:
+                continue
+            sc = int(ch.start_chunk_index or 0)
+            ec = int(ch.end_chunk_index or 0)
+            total_span = max(0, ec - sc + 1)
+            overlap_kind = "full" if total_span > 0 and len(lost_list) >= total_span else "partial"
+            partial_reports.append(
+                {
+                    "course_id": str(ch.course_id),
+                    "source_document_id": str(doc_id),
+                    "chapter_id": str(ch.id),
+                    "chapter_index": ch.chapter_index,
+                    "title": ch.title,
+                    "start_chunk_index": sc,
+                    "end_chunk_index": ec,
+                    "won_overlap_indices": won_list,
+                    "lost_overlap_indices": lost_list,
+                    "overlap_kind": overlap_kind,
+                }
+            )
+
+    return overlaps, partial_reports, owned_indices_by_doc, overlapped_indices_by_doc
 
 
 async def _backfill_course_chunks(
@@ -137,27 +214,16 @@ async def _backfill_course_chunks(
     dry_run: bool,
     report: BackfillReport,
 ) -> None:
-    overlaps, ambiguous_by_doc = _detect_overlapping_ranges(chapters)
+    overlaps, partial_reports, owned_by_doc, overlapped_by_doc = _resolve_overlapping_ranges(chapters)
     report.overlapping_ranges.extend(overlaps)
+    report.partially_overlapped_chapters.extend(partial_reports)
 
     by_doc: dict[uuid.UUID, list[CourseChapter]] = defaultdict(list)
     for ch in chapters:
         if ch.source_document_id is not None:
             by_doc[ch.source_document_id].append(ch)
 
-    for doc_id, ambiguous_indices in ambiguous_by_doc.items():
-        if not ambiguous_indices:
-            continue
-        amb_stmt = select(DocumentChunk.id).where(
-            DocumentChunk.document_id == doc_id,
-            DocumentChunk.chapter_id.is_(None),
-            DocumentChunk.chunk_index.in_(sorted(ambiguous_indices)),
-        )
-        amb_rows = (await session.scalars(amb_stmt)).all()
-        report.chunks_skipped_overlap += len(amb_rows)
-
     for doc_id, doc_chapters in by_doc.items():
-        ambiguous_indices = ambiguous_by_doc.get(doc_id, set())
         bounded = [
             ch
             for ch in doc_chapters
@@ -185,26 +251,31 @@ async def _backfill_course_chunks(
                 len(doc_chapters),
             )
 
-        for ch in bounded:
-            conditions = [
-                DocumentChunk.document_id == doc_id,
-                DocumentChunk.chapter_id.is_(None),
-                DocumentChunk.chunk_index >= int(ch.start_chunk_index or 0),
-                DocumentChunk.chunk_index <= int(ch.end_chunk_index or 0),
-            ]
-            if ambiguous_indices:
-                conditions.append(DocumentChunk.chunk_index.notin_(sorted(ambiguous_indices)))
+        doc_owned_map = owned_by_doc.get(doc_id, {})
+        doc_overlapped_set = overlapped_by_doc.get(doc_id, set())
 
-            stmt = (
-                select(DocumentChunk.id)
-                .where(and_(*conditions))
-                .order_by(DocumentChunk.chunk_index.asc())
-            )
-            eligible_ids = list((await session.scalars(stmt)).all())
-            if not eligible_ids:
+        for ch in bounded:
+            assigned_indices = sorted(doc_owned_map.get(ch.id, set()))
+            if not assigned_indices:
                 continue
 
+            stmt = (
+                select(DocumentChunk.id, DocumentChunk.chunk_index)
+                .where(
+                    DocumentChunk.document_id == doc_id,
+                    DocumentChunk.chapter_id.is_(None),
+                    DocumentChunk.chunk_index.in_(assigned_indices),
+                )
+                .order_by(DocumentChunk.chunk_index.asc())
+            )
+            eligible_rows = list((await session.execute(stmt)).all())
+            if not eligible_rows:
+                continue
+
+            eligible_ids = [row[0] for row in eligible_rows]
+            resolved_ov_count = sum(1 for row in eligible_rows if int(row[1]) in doc_overlapped_set)
             report.chunks_updated += len(eligible_ids)
+            report.chunks_resolved_overlap += resolved_ov_count
             if not dry_run:
                 for start in range(0, len(eligible_ids), batch_size):
                     batch_ids = eligible_ids[start : start + batch_size]

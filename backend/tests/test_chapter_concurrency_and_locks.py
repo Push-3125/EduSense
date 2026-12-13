@@ -37,6 +37,7 @@ from app.services.chapter_service import (
     ChapterAlreadyGeneratingError,
     ChapterConceptItem,
     ChapterDetailDTO,
+    ChapterNotFoundError,
     ChapterService,
     GeneratedChapterContent,
     TextbookTOCEntry,
@@ -1202,9 +1203,8 @@ async def test_summarize_chapter_and_auto_map_handle_post_llm_deleted_chapters(
         )
 
     monkeypatch.setattr(svc, "_generate_chapter_summary", _fake_llm)
-    dto = await svc.summarize_chapter(user_id=user_id, course_id=course_id, chapter_id=ch1_id)
-    assert dto.id == ch1_id
-    assert dto.status == "ready"
+    with pytest.raises(ChapterNotFoundError):
+        await svc.summarize_chapter(user_id=user_id, course_id=course_id, chapter_id=ch1_id)
     # update only called once (to set 'generating'), NOT for final deleted chapter
     assert chapter_repo.update.await_count == 1
 

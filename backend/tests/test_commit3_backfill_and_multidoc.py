@@ -300,9 +300,15 @@ async def test_summarize_chapter_primary_multidoc_fallback_empty_and_sync(
 def test_ingest_document_task_lock_timeout_retry_backoff_and_skip_reembed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ingest_document_task skips re-embedding already embedded docs and retries on lock timeout."""
+    """ingest_document_task skips re-embedding already embedded docs, adds jittered backoff,
+    and marks status='failed' (CHAPTER_LOCK_TIMEOUT, chapters_processed_at=None) when retries exhaust."""
+    from celery.exceptions import MaxRetriesExceededError
+
+    from app.services.chapter_service import DEFAULT_WORKER_LOCK_TIMEOUT_MS
     from app.services.document_service import DocumentService
     from app.worker.tasks import document_tasks
+
+    assert DEFAULT_WORKER_LOCK_TIMEOUT_MS == 5_000
 
     doc_id = uuid.uuid4()
     user_id = uuid.uuid4()
@@ -315,12 +321,20 @@ def test_ingest_document_task_lock_timeout_retry_backoff_and_skip_reembed(
         status="embedded",
         total_chunks=4,
         document_role="lecture",
+        processing_error_code=None,
+        chapters_processed_at=None,
     )
 
     mock_doc_repo = MagicMock()
     mock_doc_repo.session = None
     mock_doc_repo.get_by_id_and_user = AsyncMock(return_value=embedded_doc)
-    mock_doc_repo.update = AsyncMock(side_effect=AssertionError("Must not mark embedded doc processing"))
+
+    async def _doc_update(doc: Any, **updates: Any) -> Any:
+        for k, v in updates.items():
+            setattr(doc, k, v)
+        return doc
+
+    mock_doc_repo.update = AsyncMock(side_effect=_doc_update)
     mock_storage = MagicMock()
     mock_storage.download_file = MagicMock(side_effect=AssertionError("Must not download MinIO binary on retry"))
     mock_embedder = MagicMock()
@@ -375,11 +389,15 @@ def test_ingest_document_task_lock_timeout_retry_backoff_and_skip_reembed(
         pass
 
     class _FakeTaskSelf:
-        def __init__(self, retries: int) -> None:
+        def __init__(self, retries: int, max_retries: int = 10, raise_max_exc: bool = False) -> None:
             self.request = SimpleNamespace(retries=retries)
+            self.max_retries = max_retries
+            self._raise_max_exc = raise_max_exc
 
         def retry(self, *, exc: Exception, countdown: int) -> Any:
             del exc
+            if self._raise_max_exc:
+                raise MaxRetriesExceededError("exhausted")
             retry_countdowns.append(countdown)
             raise _RetryCalled()
 
@@ -390,12 +408,36 @@ def test_ingest_document_task_lock_timeout_retry_backoff_and_skip_reembed(
     for retry_idx in (0, 1, 6):
         fake_session.rollback.reset_mock()
         with pytest.raises(_RetryCalled):
-            raw_fn(_FakeTaskSelf(retry_idx), str(doc_id), str(user_id))
+            raw_fn(_FakeTaskSelf(retry_idx, max_retries=10), str(doc_id), str(user_id))
         fake_session.rollback.assert_awaited_once()
 
-    assert retry_countdowns == [15, 30, 300]
+    assert 15 <= retry_countdowns[0] <= 25
+    assert 30 <= retry_countdowns[1] <= 40
+    assert retry_countdowns[2] == 300
+    assert mock_doc_repo.update.await_count == 0
     mock_storage.download_file.assert_not_called()
     mock_embedder.aembed_batch.assert_not_awaited()
+
+    # Retries exhausted via retries >= max_retries -> marks failed with CHAPTER_LOCK_TIMEOUT
+    fake_session.commit.reset_mock()
+    mock_doc_repo.update.reset_mock()
+    with pytest.raises(ChapterLockTimeoutError):
+        raw_fn(_FakeTaskSelf(3, max_retries=3), str(doc_id), str(user_id))
+    assert embedded_doc.status == "failed"
+    assert embedded_doc.processing_error_code == "CHAPTER_LOCK_TIMEOUT"
+    assert embedded_doc.chapters_processed_at is None
+    fake_session.commit.assert_awaited_once()
+
+    # Retries exhausted via Celery MaxRetriesExceededError -> also marks failed explicitly
+    embedded_doc.status = "embedded"
+    embedded_doc.processing_error_code = None
+    fake_session.commit.reset_mock()
+    with pytest.raises(ChapterLockTimeoutError):
+        raw_fn(_FakeTaskSelf(2, max_retries=3, raise_max_exc=True), str(doc_id), str(user_id))
+    assert embedded_doc.status == "failed"
+    assert embedded_doc.processing_error_code == "CHAPTER_LOCK_TIMEOUT"
+    assert embedded_doc.chapters_processed_at is None
+    fake_session.commit.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +469,7 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
     doc_tb_id = u1
     doc_lec_id = u2
     doc_overlap_id = uuid.uuid4()
+    doc_narrow_overlap_id = uuid.uuid4()
     doc_sole_id = uuid.uuid4()
 
     ch1_id = uuid.uuid4()
@@ -434,6 +477,8 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
     ch3_id = uuid.uuid4()
     ch4_overlap_a_id = uuid.uuid4()
     ch5_overlap_b_id = uuid.uuid4()
+    ch6_wide_id = uuid.uuid4()
+    ch7_narrow_id = uuid.uuid4()
 
     bank_match_id = uuid.uuid4()
     bank_drift_id = uuid.uuid4()
@@ -461,6 +506,7 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
                 (doc_tb_id, "Textbook A", "textbook"),
                 (doc_lec_id, "Lecture Tie", "lecture"),
                 (doc_overlap_id, "Overlap Doc", "textbook"),
+                (doc_narrow_overlap_id, "Narrow Overlap Doc", "textbook"),
                 (doc_sole_id, "Sole Lecture Doc", "lecture"),
             ]:
                 await conn.execute(
@@ -483,13 +529,16 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
             # Chapters:
             # - ch1 & ch2 split doc_tb_id [0..1] and [2..3] cleanly
             # - ch3 owns doc_sole_id with NULL chunk range (single chapter on doc -> safe backfill)
-            # - ch4 & ch5 overlap on doc_overlap_id [0..2] and [1..3] -> indices 1, 2 ambiguous (skip!)
+            # - ch4 & ch5 overlap on doc_overlap_id [0..2] vs [1..3] (equal span=2 -> ch4 wins 1..2)
+            # - ch6 & ch7 overlap on doc_narrow_overlap_id [0..3] vs [1..2] -> narrower ch7 wins 1..2!
             for chid, idx, title, did, sc, ec, mode in [
                 (ch1_id, 1, "Chuong 1: Nhap mon", doc_tb_id, 0, 1, "textbook_toc"),
                 (ch2_id, 2, "Chuong 2: Phat trien", doc_tb_id, 2, 3, "textbook_toc"),
                 (ch3_id, 3, "Bai 3: Slide le", doc_sole_id, None, None, "lecture_1to1"),
                 (ch4_overlap_a_id, 4, "Overlap A", doc_overlap_id, 0, 2, "textbook_toc"),
                 (ch5_overlap_b_id, 5, "Overlap B", doc_overlap_id, 1, 3, "textbook_toc"),
+                (ch6_wide_id, 6, "Wide Ch", doc_narrow_overlap_id, 0, 3, "textbook_toc"),
+                (ch7_narrow_id, 7, "Narrow Ch", doc_narrow_overlap_id, 1, 2, "textbook_toc"),
             ]:
                 await conn.execute(
                     text(
@@ -511,8 +560,8 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
                     },
                 )
 
-            # Chunks on doc_tb_id (4), doc_sole_id (2), doc_overlap_id (4) — all chapter_id NULL
-            for did, count in [(doc_tb_id, 4), (doc_sole_id, 2), (doc_overlap_id, 4)]:
+            # Chunks on doc_tb_id (4), doc_sole_id (2), doc_overlap_id (4), doc_narrow_overlap_id (4)
+            for did, count in [(doc_tb_id, 4), (doc_sole_id, 2), (doc_overlap_id, 4), (doc_narrow_overlap_id, 4)]:
                 for cidx in range(count):
                     await conn.execute(
                         text(
@@ -569,20 +618,32 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
                 {"qid": uuid.uuid4(), "bid": bank_contra_id, "cid": course_id, "chid": ch1_id},
             )
 
-        # 1. Dry-run makes zero modifications
+        # 1. Dry-run makes zero modifications and reports deterministic overlap precedence
         report_path = tmp_path / "backfill_report.json"
         dry_report = await run_backfill(
             session_factory=session_factory,
             dry_run=True,
             course_id=course_id,
             batch_size=2,
+            run_vacuum=True,
+            vacuum_engine=engine,
             report_file=report_path,
         )
-        assert dry_report.chunks_updated == 8  # 4 (tb) + 2 (sole) + 2 non-overlapping (overlap idx 0 and 3)
-        assert dry_report.chunks_skipped_overlap == 2  # overlap indices 1 and 2
+        assert dry_report.chunks_updated == 14  # 4 (tb) + 2 (sole) + 4 (equal-span) + 4 (narrow)
+        assert dry_report.chunks_resolved_overlap == 4  # 2 indices on each overlap doc
+        assert dry_report.chunks_skipped_overlap == 0
+        assert dry_report.vacuum_executed is False  # dry_run must not VACUUM
         assert dry_report.question_banks_updated == 1
         assert dry_report.question_banks_skipped == 2
-        assert len(dry_report.overlapping_ranges) == 1
+        assert len(dry_report.overlapping_ranges) == 2
+        assert len(dry_report.partially_overlapped_chapters) == 4
+        partial_by_ch = {entry["chapter_index"]: entry for entry in dry_report.partially_overlapped_chapters}
+        assert partial_by_ch[4]["won_overlap_indices"] == [1, 2]
+        assert partial_by_ch[5]["lost_overlap_indices"] == [1, 2]
+        assert partial_by_ch[7]["won_overlap_indices"] == [1, 2]
+        assert partial_by_ch[7]["overlap_kind"] == "partial"
+        assert partial_by_ch[6]["lost_overlap_indices"] == [1, 2]
+        assert partial_by_ch[6]["overlap_kind"] == "partial"
         assert report_path.exists()
 
         async with engine.begin() as conn:
@@ -594,15 +655,18 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
             ).scalar_one()
             assert still_null == 4
 
-        # 2. Real backfill run applies updates and skips ambiguous overlaps / drifted banks
+        # 2. Real backfill run applies deterministic updates + VACUUM ANALYZE on AUTOCOMMIT connection
         real_report = await run_backfill(
             session_factory=session_factory,
             dry_run=False,
             course_id=course_id,
             batch_size=2,
+            run_vacuum=True,
+            vacuum_engine=engine,
         )
-        assert real_report.chunks_updated == 8
-        assert real_report.chunks_skipped_overlap == 2
+        assert real_report.chunks_updated == 14
+        assert real_report.chunks_resolved_overlap == 4
+        assert real_report.vacuum_executed is True
         assert real_report.question_banks_updated == 1
         assert real_report.question_banks_skipped == 2
 
@@ -625,16 +689,41 @@ async def test_postgres_multidoc_deterministic_order_and_backfill_chapter_links(
                     {"did": doc_sole_id, "chid": ch3_id},
                 )
             ).scalar_one()
-            ov_null_cnt = (
+            ov_rows = (
                 await conn.execute(
-                    text("SELECT COUNT(*) FROM document_chunks WHERE document_id = :did AND chapter_id IS NULL"),
+                    text(
+                        "SELECT chunk_index, chapter_id FROM document_chunks "
+                        "WHERE document_id = :did ORDER BY chunk_index ASC"
+                    ),
                     {"did": doc_overlap_id},
                 )
-            ).scalar_one()
+            ).all()
+            narrow_rows = (
+                await conn.execute(
+                    text(
+                        "SELECT chunk_index, chapter_id FROM document_chunks "
+                        "WHERE document_id = :did ORDER BY chunk_index ASC"
+                    ),
+                    {"did": doc_narrow_overlap_id},
+                )
+            ).all()
             assert tb_ch1_cnt == 2
             assert tb_ch2_cnt == 2
             assert sole_cnt == 2
-            assert ov_null_cnt == 2  # overlap indices 1 & 2 untouched
+            # Equal span [0..2] ch4 vs [1..3] ch5 -> smaller chapter_index (ch4) wins indices 1..2; 0 NULL left
+            assert [(r[0], r[1]) for r in ov_rows] == [
+                (0, ch4_overlap_a_id),
+                (1, ch4_overlap_a_id),
+                (2, ch4_overlap_a_id),
+                (3, ch5_overlap_b_id),
+            ]
+            # Wide [0..3] ch6 vs narrow [1..2] ch7 -> narrower ch7 wins indices 1..2
+            assert [(r[0], r[1]) for r in narrow_rows] == [
+                (0, ch6_wide_id),
+                (1, ch7_narrow_id),
+                (2, ch7_narrow_id),
+                (3, ch6_wide_id),
+            ]
 
             banks_state = (
                 await conn.execute(

@@ -8,9 +8,12 @@ Adheres strictly to EduSense Invariants:
 """
 
 import logging
+import random
 import uuid
 from datetime import UTC, datetime
 from typing import Any
+
+from celery.exceptions import MaxRetriesExceededError
 
 from app.clients.storage_client import get_storage_client
 from app.core.config import settings
@@ -39,6 +42,37 @@ logger = logging.getLogger("edusense.worker.documents")
 async_session_factory = create_worker_session_factory()
 
 
+def _compute_lock_retry_countdown(retries: int) -> int:
+    """Exponential backoff (base 15s) with uniform 0..10s jitter, capped at 300s."""
+    return int(min(300, 15 * (2**retries) + random.randint(0, 10)))
+
+
+async def _mark_chapter_lock_exhausted(
+    document_uuid: uuid.UUID,
+    user_uuid: uuid.UUID | None,
+) -> None:
+    """Persist an explicit retryable failure state when chapter lock retries are exhausted."""
+    async with async_session_factory() as err_session:
+        doc_repo = DocumentRepository(err_session)
+        if user_uuid is not None:
+            doc_obj = await doc_repo.get_by_id_and_user(
+                document_id=document_uuid,
+                user_id=user_uuid,
+            )
+        else:
+            from app.repositories.document_repo import Document
+
+            doc_obj = await err_session.get(Document, document_uuid)
+        if doc_obj is not None:
+            await doc_repo.update(
+                doc_obj,
+                status="failed",
+                processing_error_code="CHAPTER_LOCK_TIMEOUT",
+                chapters_processed_at=None,
+            )
+            await err_session.commit()
+
+
 @celery_app.task(
     name="app.worker.tasks.document.ingest_document",
     bind=True,
@@ -65,6 +99,7 @@ def ingest_document_task(
     """
     doc_uuid = uuid.UUID(document_id)
     user_uuid = uuid.UUID(user_id) if user_id else None
+    resolved_user_holder: list[uuid.UUID | None] = [user_uuid]
 
     async def _execute_ingestion() -> str:
         async with async_session_factory() as session:
@@ -84,6 +119,7 @@ def ingest_document_task(
                 if doc_obj is None:
                     raise ValueError(f"Document '{doc_uuid}' not found.")
                 resolved_user_uuid = doc_obj.user_id
+            resolved_user_holder[0] = resolved_user_uuid
 
             service = DocumentService(
                 document_repo=doc_repo,
@@ -154,14 +190,29 @@ def ingest_document_task(
         }
     except ChapterLockTimeoutError as exc:
         retries = int(getattr(self.request, "retries", 0) or 0)
-        countdown = min(300, 15 * (2**retries))
-        logger.warning(
-            "Course chapter lock timeout during document %s ingestion (retry=%s); retrying in %ss.",
-            document_id,
+        raw_max_retries = getattr(self, "max_retries", 3)
+        max_retries = int(raw_max_retries if raw_max_retries is not None else 3)
+        if retries < max_retries:
+            countdown = _compute_lock_retry_countdown(retries)
+            logger.warning(
+                "Course chapter lock timeout during document %s ingestion (retry=%s/%s); retrying in %ss.",
+                document_id,
+                retries,
+                max_retries,
+                countdown,
+            )
+            try:
+                raise self.retry(exc=exc, countdown=countdown)
+            except MaxRetriesExceededError:
+                pass
+        logger.error(
+            "Exhausted chapter lock retries (%s/%s) for document %s; marking failed (CHAPTER_LOCK_TIMEOUT).",
             retries,
-            countdown,
+            max_retries,
+            document_id,
         )
-        raise self.retry(exc=exc, countdown=countdown)
+        run_async(lambda: _mark_chapter_lock_exhausted(doc_uuid, resolved_user_holder[0]))
+        raise
     except Exception:
         logger.exception("Task ingest_document_task failed for document %s", document_id)
         # Re-raise for Celery retry policy if transient

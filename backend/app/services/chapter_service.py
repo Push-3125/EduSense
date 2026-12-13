@@ -105,7 +105,7 @@ class ChapterGroundingError(ChapterServiceError):
 
 
 CHAPTER_GENERATING_STALE_SECONDS: int = 300
-DEFAULT_WORKER_LOCK_TIMEOUT_MS: int = 45_000
+DEFAULT_WORKER_LOCK_TIMEOUT_MS: int = 5_000
 
 
 class ChapterAlreadyGeneratingError(ChapterServiceError):
@@ -706,13 +706,6 @@ class ChapterService:
         )
         default_title = chapter.title
         chapter_index = chapter.chapter_index
-        chapter_source_doc_id = chapter.source_document_id
-        chapter_start_page = chapter.start_page
-        chapter_end_page = chapter.end_page
-        chapter_start_chunk = chapter.start_chunk_index
-        chapter_end_chunk = chapter.end_chunk_index
-        chapter_source_mode = chapter.source_mode
-        chapter_created_at = getattr(chapter, "created_at", None) or datetime.now(UTC)
         course_snapshot = SimpleNamespace(
             id=course.id,
             user_id=course.user_id,
@@ -798,41 +791,20 @@ class ChapterService:
         fresh_chapter = await self.chapter_repo.get_by_course_and_id(
             course_id=course_id, chapter_id=chapter_id, user_id=user_id
         )
-        if not fresh_course or not fresh_chapter:
+        if not fresh_course:
             logger.info(
-                "Skipping chapter summary persistence for '%s' in course '%s' because chapter/course was deleted or merged during LLM call.",  # noqa: E501
+                "Aborting chapter summary persistence for '%s' in course '%s' because course was deleted during LLM call.",  # noqa: E501
                 chapter_id,
                 course_id,
             )
-            now_done = datetime.now(UTC)
-            resolved_snapshot_title = (
-                default_title
-                if (default_title or "").strip()
-                else (generated.title or f"Chương {chapter_index}")
+            raise ChapterCourseNotFoundError(f"Course {course_id} not found.")
+        if not fresh_chapter:
+            logger.info(
+                "Aborting chapter summary persistence for '%s' in course '%s' because chapter was deleted or merged during LLM call.",  # noqa: E501
+                chapter_id,
+                course_id,
             )
-            snapshot_chapter = SimpleNamespace(
-                id=chapter_id,
-                course_id=course_id,
-                chapter_index=chapter_index,
-                title=resolved_snapshot_title,
-                short_description=generated.short_description,
-                detailed_summary=generated.detailed_summary,
-                key_topics=list(generated.key_topics or []),
-                key_concepts=[c.model_dump() for c in (generated.key_concepts or [])],
-                source_document_id=chapter_source_doc_id,
-                start_page=chapter_start_page,
-                end_page=chapter_end_page,
-                start_chunk_index=chapter_start_chunk,
-                end_chunk_index=chapter_end_chunk,
-                source_mode=chapter_source_mode,
-                status=status_val,
-                created_at=chapter_created_at,
-                updated_at=now_done,
-                is_edited=False,
-                clo_ids=clo_ids_out,
-                summary_scope_mode="chapter_current",
-            )
-            return self._to_detail_dto(course_snapshot, snapshot_chapter)
+            raise ChapterNotFoundError(f"Chapter '{chapter_id}' not found in course '{course_id}'.")
 
         # Preserve real chapter title from uploaded file/TOC instead of letting AI rename it
         resolved_title = (
