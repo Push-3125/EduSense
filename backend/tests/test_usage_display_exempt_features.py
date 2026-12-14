@@ -1,4 +1,4 @@
-"""Regression tests: UsageService daily_tokens_used excludes NON_DAILY_BUDGET_FEATURES."""
+"""Regression tests: UsageService student summary hides NON_DAILY_BUDGET_FEATURES."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def _create_usage_table(engine) -> None:
 
 @pytest.mark.asyncio
 async def test_daily_used_excludes_non_daily_budget_features_while_keeping_breakdown() -> None:
-    """Exempt features (chapter_toc_split, syllabus_extraction) stay in by_feature but are excluded from daily_used."""
+    """Exempt system features (chapter_toc_split, syllabus_extraction) are excluded from student usage summary."""
     assert {"chapter_toc_split", "syllabus_extraction"}.issubset(NON_DAILY_BUDGET_FEATURES)
 
     engine = create_engine("sqlite:///:memory:")
@@ -149,20 +149,30 @@ async def test_daily_used_excludes_non_daily_budget_features_while_keeping_break
         svc_no_redis = UsageService(usage_repo=repo, token_budget_service=None)
         dto_db_only = await svc_no_redis.get_user_usage_summary(user_id=uid, plan_code="free", days=30)
 
+        # Default get_user_summary (internal/admin accounting) retains all 4 requests & 32,937 tokens
+        raw_summary = await repo.get_user_summary(user_id=uid, days=30)
+
     engine.dispose()
 
     assert dto.daily_tokens_used == 20688
     assert dto.daily_token_budget == 25000
     assert dto_db_only.daily_tokens_used == 20688
 
-    # Breakdown by feature retains exempt features intact for telemetry visibility
+    # Student-facing 30-day totals & breakdowns match quota-charged features only
+    assert dto.total_tokens == 20688
+    assert dto.total_requests == 2
+    assert dto.estimated_cost == round(0.006371 + 0.009217, 6)
+
     by_feat = {item.feature: item.total_tokens for item in dto.by_feature}
     assert by_feat == {
         "chapter_summary": 11907,
         "course_summary": 8781,
-        "chapter_toc_split": 8749,
-        "syllabus_extraction": 3500,
     }
+    by_prov = {item.provider: (item.total_requests, item.total_tokens) for item in dto.by_provider}
+    assert by_prov == {"deepseek": (2, 20688)}
+
+    assert raw_summary.total_requests == 4
+    assert raw_summary.total_tokens == 32937
 
 
 @pytest.mark.asyncio
