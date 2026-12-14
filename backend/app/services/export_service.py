@@ -144,10 +144,13 @@ _LATEX_SYMBOLS: list[tuple[str, str]] = [
     (r"\\(log|ln|sin|cos|tan|cot|sec|csc|lim|max|min|exp|arg|det|gcd)\b", r"\1"),
 ]
 
+DOCX_BODY_FONT = "Arial"
+DOCX_MONO_FONT = "Courier New"
+
 _FONT_LOCK = threading.Lock()
 # ReportLab TTFontFile.makeSubset mutates shared singleton font stream cursors without locking.
 _PDF_RENDER_LOCK = threading.Lock()
-_REGISTERED_PDF_FONTS: dict[str, str] | None = None
+_REGISTERED_PDF_FONTS: dict[str, Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -528,21 +531,67 @@ def _parse_markdown_blocks(text: str | None) -> list[dict[str, Any]]:
     return blocks
 
 
-def _markdown_inline_to_rl(text: str, mono_font: str | None = None) -> str:
+def _escape_rl_text(
+    text: str,
+    supported_codepoints: frozenset[int] | None = None,
+    fallback_font: str | None = None,
+) -> str:
+    """XML-escape text for ReportLab Paragraph and route missing glyphs to fallback font."""
+    clean = strip_xml_control_chars(text)
+    if not clean or not supported_codepoints or not fallback_font:
+        return xml_escape(clean)
+
+    if all(ord(ch) in supported_codepoints for ch in clean):
+        return xml_escape(clean)
+
+    parts: list[str] = []
+    buf: list[str] = []
+    buf_supported = ord(clean[0]) in supported_codepoints
+    for ch in clean:
+        ch_supported = ord(ch) in supported_codepoints
+        if ch_supported == buf_supported:
+            buf.append(ch)
+            continue
+        chunk = xml_escape("".join(buf))
+        parts.append(chunk if buf_supported else f'<font name="{fallback_font}">{chunk}</font>')
+        buf = [ch]
+        buf_supported = ch_supported
+    if buf:
+        chunk = xml_escape("".join(buf))
+        parts.append(chunk if buf_supported else f'<font name="{fallback_font}">{chunk}</font>')
+    return "".join(parts)
+
+
+def _markdown_inline_to_rl(
+    text: str,
+    mono_font: str | None = None,
+    supported_codepoints: frozenset[int] | None = None,
+    fallback_font: str | None = None,
+    mono_codepoints: frozenset[int] | None = None,
+) -> str:
     """Convert inline **bold**, *italic*, `code` into XML-safe ReportLab Paragraph markup."""
-    escaped = xml_escape(strip_xml_control_chars(text))
-    # Inline code first so asterisks inside code stay literal
-    if mono_font:
-        escaped = re.sub(
-            r"`([^`\n]+)`",
-            rf'<font name="{mono_font}">\1</font>',
-            escaped,
-        )
-    else:
-        escaped = re.sub(r"`([^`\n]+)`", r"<b>\1</b>", escaped)
-    escaped = re.sub(r"\*\*([^*\n]+?)\*\*", r"<b>\1</b>", escaped)
-    escaped = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<i>\1</i>", escaped)
-    return escaped
+    parts: list[str] = []
+    for style_kind, segment in _tokenize_inline_markdown(text):
+        if style_kind == "code":
+            escaped = _escape_rl_text(
+                segment,
+                supported_codepoints=mono_codepoints or supported_codepoints,
+                fallback_font=fallback_font,
+            )
+            parts.append(f'<font name="{mono_font}">{escaped}</font>' if mono_font else f"<b>{escaped}</b>")
+        else:
+            escaped = _escape_rl_text(
+                segment,
+                supported_codepoints=supported_codepoints,
+                fallback_font=fallback_font,
+            )
+            if style_kind == "bold":
+                parts.append(f"<b>{escaped}</b>")
+            elif style_kind == "italic":
+                parts.append(f"<i>{escaped}</i>")
+            else:
+                parts.append(escaped)
+    return "".join(parts)
 
 
 def _tokenize_inline_markdown(text: str) -> list[tuple[str, str]]:
@@ -581,8 +630,8 @@ def _find_first_existing(paths: list[str]) -> str | None:
     return None
 
 
-def _ensure_unicode_pdf_fonts() -> dict[str, str]:
-    """Register Unicode TTF fonts + fontFamily('EduSenseUnicode') once, thread-safely."""
+def _ensure_unicode_pdf_fonts() -> dict[str, Any]:
+    """Register Arial/Liberation Unicode TTF fonts + glyph fallback once, thread-safely."""
     global _REGISTERED_PDF_FONTS
     with _FONT_LOCK:
         if _REGISTERED_PDF_FONTS is not None:
@@ -591,42 +640,61 @@ def _ensure_unicode_pdf_fonts() -> dict[str, str]:
         from reportlab.pdfbase import pdfmetrics
         from reportlab.pdfbase.ttfonts import TTFont
 
+        # Prefer true Arial on Windows and metric-compatible Liberation Sans on Linux,
+        # falling back to Noto Sans / DejaVu Sans when unavailable.
         regular_path = _find_first_existing(
             [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
                 "C:/Windows/Fonts/arial.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
                 "C:/Windows/Fonts/segoeui.ttf",
             ]
         )
         bold_path = _find_first_existing(
             [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
                 "C:/Windows/Fonts/arialbd.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                 "C:/Windows/Fonts/segoeuib.ttf",
             ]
         )
         italic_path = _find_first_existing(
             [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
                 "C:/Windows/Fonts/ariali.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Italic.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Italic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
                 "C:/Windows/Fonts/segoeuii.ttf",
             ]
         )
         bold_italic_path = _find_first_existing(
             [
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf",
                 "C:/Windows/Fonts/arialbi.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
                 "C:/Windows/Fonts/segoeuiz.ttf",
             ]
         )
         mono_path = _find_first_existing(
             [
+                "C:/Windows/Fonts/cour.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
                 "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
                 "C:/Windows/Fonts/consola.ttf",
+            ]
+        )
+        fallback_path = _find_first_existing(
+            [
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "C:/Windows/Fonts/seguisym.ttf",
             ]
         )
 
@@ -641,12 +709,17 @@ def _ensure_unicode_pdf_fonts() -> dict[str, str]:
                 "italic": "Helvetica-Oblique",
                 "boldItalic": "Helvetica-BoldOblique",
                 "mono": "Courier",
+                "fallback": None,
+                "supported_codepoints": None,
+                "mono_codepoints": None,
                 "unicode_ready": "false",
             }
             return _REGISTERED_PDF_FONTS
 
         normal_name = "EduSenseUnicode"
-        pdfmetrics.registerFont(TTFont(normal_name, regular_path))
+        normal_tt = TTFont(normal_name, regular_path)
+        pdfmetrics.registerFont(normal_tt)
+        supported_codepoints = frozenset(normal_tt.face.charToGlyph.keys())
 
         if bold_path:
             bold_name = "EduSenseUnicode-Bold"
@@ -675,11 +748,20 @@ def _ensure_unicode_pdf_fonts() -> dict[str, str]:
             boldItalic=bold_italic_name,
         )
 
+        mono_codepoints: frozenset[int] | None = None
         if mono_path:
             mono_name = "EduSenseMono"
-            pdfmetrics.registerFont(TTFont(mono_name, mono_path))
+            mono_tt = TTFont(mono_name, mono_path)
+            pdfmetrics.registerFont(mono_tt)
+            mono_codepoints = frozenset(mono_tt.face.charToGlyph.keys())
         else:
             mono_name = normal_name
+            mono_codepoints = supported_codepoints
+
+        fallback_name: str | None = None
+        if fallback_path and fallback_path != regular_path:
+            fallback_name = "EduSenseMathFallback"
+            pdfmetrics.registerFont(TTFont(fallback_name, fallback_path))
 
         _REGISTERED_PDF_FONTS = {
             "normal": normal_name,
@@ -687,6 +769,9 @@ def _ensure_unicode_pdf_fonts() -> dict[str, str]:
             "italic": italic_name,
             "boldItalic": bold_italic_name,
             "mono": mono_name,
+            "fallback": fallback_name,
+            "supported_codepoints": supported_codepoints,
+            "mono_codepoints": mono_codepoints,
             "unicode_ready": "true",
         }
         return _REGISTERED_PDF_FONTS
@@ -716,6 +801,25 @@ def _render_pdf(snapshot: _ExportDocumentSnapshot) -> bytes:
     normal_font = fonts["normal"]
     bold_font = fonts["bold"]
     mono_font = fonts["mono"]
+    fallback_font: str | None = fonts.get("fallback")
+    supported_codepoints: frozenset[int] | None = fonts.get("supported_codepoints")
+    mono_codepoints: frozenset[int] | None = fonts.get("mono_codepoints")
+
+    def _rl_inline(text: str) -> str:
+        return _markdown_inline_to_rl(
+            text,
+            mono_font=mono_font,
+            supported_codepoints=supported_codepoints,
+            fallback_font=fallback_font,
+            mono_codepoints=mono_codepoints,
+        )
+
+    def _rl_escape(text: str, use_mono: bool = False) -> str:
+        return _escape_rl_text(
+            text,
+            supported_codepoints=mono_codepoints if use_mono else supported_codepoints,
+            fallback_font=fallback_font,
+        )
 
     buf = io.BytesIO()
     margin_x = 1.8 * cm
@@ -825,10 +929,10 @@ def _render_pdf(snapshot: _ExportDocumentSnapshot) -> bytes:
     )
 
     story: list[Any] = []
-    story.append(Paragraph(_markdown_inline_to_rl(snapshot.title, mono_font), title_style))
-    story.append(Paragraph(_markdown_inline_to_rl(snapshot.subtitle, mono_font), subtitle_style))
+    story.append(Paragraph(_rl_inline(snapshot.title), title_style))
+    story.append(Paragraph(_rl_inline(snapshot.subtitle), subtitle_style))
     for line in snapshot.metadata_lines:
-        story.append(Paragraph(_markdown_inline_to_rl(line, mono_font), meta_style))
+        story.append(Paragraph(_rl_inline(line), meta_style))
     story.append(Spacer(1, 6))
     story.append(HRFlowable(width="100%", thickness=0.8, color=border, spaceAfter=8))
 
@@ -841,7 +945,7 @@ def _render_pdf(snapshot: _ExportDocumentSnapshot) -> bytes:
         blocks = _parse_markdown_blocks(text)
         if not blocks:
             if prefix_bold:
-                story.append(Paragraph(f"<b>{xml_escape(prefix_bold)}</b> —", style))
+                story.append(Paragraph(f"<b>{_rl_escape(prefix_bold)}</b> —", style))
             return
 
         prefix_used = False
@@ -849,20 +953,20 @@ def _render_pdf(snapshot: _ExportDocumentSnapshot) -> bytes:
             btype = blk["type"]
             if btype == "table":
                 if prefix_bold and not prefix_used:
-                    story.append(Paragraph(f"<b>{xml_escape(prefix_bold)}</b>", style))
+                    story.append(Paragraph(f"<b>{_rl_escape(prefix_bold)}</b>", style))
                     prefix_used = True
                 num_cols = max(1, int(blk["num_cols"]))
                 col_widths = [avail_width / num_cols] * num_cols
                 table_data: list[list[Any]] = [
                     [
-                        Paragraph(_markdown_inline_to_rl(cell, mono_font), cell_header_style)
+                        Paragraph(_rl_inline(cell), cell_header_style)
                         for cell in blk["headers"]
                     ]
                 ]
                 for row in blk["rows"]:
                     table_data.append(
                         [
-                            Paragraph(_markdown_inline_to_rl(cell, mono_font), cell_style)
+                            Paragraph(_rl_inline(cell), cell_style)
                             for cell in row
                         ]
                     )
@@ -884,26 +988,26 @@ def _render_pdf(snapshot: _ExportDocumentSnapshot) -> bytes:
                 story.append(Spacer(1, 5))
             elif btype == "code":
                 if prefix_bold and not prefix_used:
-                    story.append(Paragraph(f"<b>{xml_escape(prefix_bold)}</b>", style))
+                    story.append(Paragraph(f"<b>{_rl_escape(prefix_bold)}</b>", style))
                     prefix_used = True
-                code_html = xml_escape(blk["text"]).replace("\n", "<br/>")
+                code_html = _rl_escape(blk["text"], use_mono=True).replace("\n", "<br/>")
                 story.append(Paragraph(code_html, code_style))
             elif btype == "bullet":
-                body_html = f"• {_markdown_inline_to_rl(blk['text'], mono_font)}"
+                body_html = f"• {_rl_inline(blk['text'])}"
                 if prefix_bold and not prefix_used:
-                    story.append(Paragraph(f"<b>{xml_escape(prefix_bold)}</b>", style))
+                    story.append(Paragraph(f"<b>{_rl_escape(prefix_bold)}</b>", style))
                     prefix_used = True
                 story.append(Paragraph(body_html, indent_style))
             elif btype == "heading":
-                body_html = f"<b>{_markdown_inline_to_rl(blk['text'], mono_font)}</b>"
+                body_html = f"<b>{_rl_inline(blk['text'])}</b>"
                 if prefix_bold and not prefix_used:
-                    body_html = f"<b>{xml_escape(prefix_bold)}</b> {body_html}"
+                    body_html = f"<b>{_rl_escape(prefix_bold)}</b> {body_html}"
                     prefix_used = True
                 story.append(Paragraph(body_html, style))
             else:
-                body_html = _markdown_inline_to_rl(blk["text"], mono_font)
+                body_html = _rl_inline(blk["text"])
                 if prefix_bold and not prefix_used:
-                    body_html = f"<b>{xml_escape(prefix_bold)}</b> {body_html}"
+                    body_html = f"<b>{_rl_escape(prefix_bold)}</b> {body_html}"
                     prefix_used = True
                 story.append(Paragraph(body_html, style))
 
@@ -916,7 +1020,7 @@ def _render_pdf(snapshot: _ExportDocumentSnapshot) -> bytes:
         if snapshot.mode == "attempt_review" and item.max_score is not None:
             score_txt = f"{item.score:.2f}" if item.score is not None else "—"
             header_parts.append(f"— Điểm: {score_txt}/{item.max_score:.2f}")
-        story.append(Paragraph(xml_escape(" ".join(header_parts)), q_header_style))
+        story.append(Paragraph(_rl_escape(" ".join(header_parts)), q_header_style))
 
         append_pdf_rich(item.content, body_style)
 
@@ -959,17 +1063,67 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
     from docx import Document
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
-    from docx.shared import Inches, Pt, RGBColor
+    from docx.shared import Cm, Inches, Pt, RGBColor
 
     doc = Document()
-    normal_style = doc.styles["Normal"]
-    normal_style.font.name = "DejaVu Sans"
-    normal_style.font.size = Pt(10.5)
+
+    # Match A4 page size & 1.8 cm margins with _render_pdf for visual parity.
+    section = doc.sections[0]
+    section.page_width = Cm(21.0)
+    section.page_height = Cm(29.7)
+    section.left_margin = Cm(1.8)
+    section.right_margin = Cm(1.8)
+    section.top_margin = Cm(1.8)
+    section.bottom_margin = Cm(1.8)
+
+    def _set_docx_rfonts(r_pr: Any, font_name: str) -> None:
+        r_fonts = r_pr.find(qn("w:rFonts"))
+        if r_fonts is None:
+            r_fonts = OxmlElement("w:rFonts")
+            r_pr.insert(0, r_fonts)
+        for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+            r_fonts.set(qn(attr), font_name)
+        for theme_attr in ("w:asciiTheme", "w:hAnsiTheme", "w:cstheme", "w:eastAsiaTheme"):
+            r_fonts.attrib.pop(qn(theme_attr), None)
+
+    def _apply_style_font(style_name: str, font_name: str, size_pt: float | None = None) -> None:
+        if style_name not in doc.styles:
+            return
+        style = doc.styles[style_name]
+        style.font.name = font_name
+        if size_pt is not None:
+            style.font.size = Pt(size_pt)
+        _set_docx_rfonts(style.element.get_or_add_rPr(), font_name)
+
+    _apply_style_font("Normal", DOCX_BODY_FONT, size_pt=10.0)
+    _apply_style_font("List Bullet", DOCX_BODY_FONT, size_pt=10.0)
 
     ink = RGBColor(0x1E, 0x29, 0x3B)
     muted = RGBColor(0x47, 0x55, 0x69)
     accent = RGBColor(0x4F, 0x46, 0xE5)
     success = RGBColor(0x0F, 0x76, 0x6E)
+
+    def _add_run(
+        paragraph: Any,
+        text: str,
+        font_name: str = DOCX_BODY_FONT,
+        size_pt: float | None = None,
+        bold: bool = False,
+        italic: bool = False,
+        color: RGBColor | None = None,
+    ) -> Any:
+        run = paragraph.add_run(text)
+        run.font.name = font_name
+        _set_docx_rfonts(run._r.get_or_add_rPr(), font_name)
+        if size_pt is not None:
+            run.font.size = Pt(size_pt)
+        if bold:
+            run.bold = True
+        if italic:
+            run.italic = True
+        if color is not None:
+            run.font.color.rgb = color
+        return run
 
     def _shade_cell(cell: Any, fill_hex: str) -> None:
         tc_pr = cell._tc.get_or_add_tcPr()
@@ -984,20 +1138,29 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
         text: str,
         color: RGBColor | None = None,
         force_bold: bool = False,
+        size_pt: float | None = None,
     ) -> None:
         for style_kind, segment in _tokenize_inline_markdown(text):
-            run = paragraph.add_run(segment)
-            if style_kind == "code":
-                run.font.name = "DejaVu Sans Mono"
-                run.font.size = Pt(9.5)
-            else:
-                run.font.name = "DejaVu Sans"
-            if force_bold or style_kind == "bold":
-                run.bold = True
-            if style_kind == "italic":
-                run.italic = True
-            if color is not None:
-                run.font.color.rgb = color
+            is_code = style_kind == "code"
+            _add_run(
+                paragraph,
+                segment,
+                font_name=DOCX_MONO_FONT if is_code else DOCX_BODY_FONT,
+                size_pt=9.0 if is_code else size_pt,
+                bold=(force_bold or style_kind == "bold"),
+                italic=(style_kind == "italic"),
+                color=color,
+            )
+
+    def _add_prefix_header(
+        prefix_bold: str,
+        indent_inches: float,
+        color: RGBColor | None,
+    ) -> None:
+        p_hdr = doc.add_paragraph()
+        if indent_inches:
+            p_hdr.paragraph_format.left_indent = Inches(indent_inches)
+        _add_run(p_hdr, strip_xml_control_chars(prefix_bold), bold=True, color=color)
 
     def _append_docx_rich(
         text: str | None,
@@ -1011,10 +1174,12 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
                 p = doc.add_paragraph()
                 if indent_inches:
                     p.paragraph_format.left_indent = Inches(indent_inches)
-                r = p.add_run(f"{strip_xml_control_chars(prefix_bold)} —")
-                r.bold = True
-                if color:
-                    r.font.color.rgb = color
+                _add_run(
+                    p,
+                    f"{strip_xml_control_chars(prefix_bold)} —",
+                    bold=True,
+                    color=color,
+                )
             return
 
         prefix_used = False
@@ -1022,13 +1187,7 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
             btype = blk["type"]
             if btype == "table":
                 if prefix_bold and not prefix_used:
-                    p_hdr = doc.add_paragraph()
-                    if indent_inches:
-                        p_hdr.paragraph_format.left_indent = Inches(indent_inches)
-                    r_hdr = p_hdr.add_run(strip_xml_control_chars(prefix_bold))
-                    r_hdr.bold = True
-                    if color:
-                        r_hdr.font.color.rgb = color
+                    _add_prefix_header(prefix_bold, indent_inches, color)
                     prefix_used = True
                 num_cols = max(1, int(blk["num_cols"]))
                 headers = blk["headers"]
@@ -1039,34 +1198,28 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
                     cell = table.cell(0, c_idx)
                     _shade_cell(cell, "EEF2FF")
                     p_cell = cell.paragraphs[0]
-                    _add_inline_runs(p_cell, cell_text, color=ink, force_bold=True)
+                    _add_inline_runs(p_cell, cell_text, color=ink, force_bold=True, size_pt=9.0)
                 for r_idx, row in enumerate(rows, start=1):
                     for c_idx, cell_text in enumerate(row):
                         p_cell = table.cell(r_idx, c_idx).paragraphs[0]
-                        _add_inline_runs(p_cell, cell_text, color=ink)
+                        _add_inline_runs(p_cell, cell_text, color=ink, size_pt=9.0)
                 doc.add_paragraph()
             elif btype == "code":
                 if prefix_bold and not prefix_used:
-                    p_hdr = doc.add_paragraph()
-                    if indent_inches:
-                        p_hdr.paragraph_format.left_indent = Inches(indent_inches)
-                    r_hdr = p_hdr.add_run(strip_xml_control_chars(prefix_bold))
-                    r_hdr.bold = True
+                    _add_prefix_header(prefix_bold, indent_inches, color)
                     prefix_used = True
                 p = doc.add_paragraph()
                 p.paragraph_format.left_indent = Inches(indent_inches + 0.2)
-                r = p.add_run(strip_xml_control_chars(blk["text"]))
-                r.font.name = "DejaVu Sans Mono"
-                r.font.size = Pt(9.0)
+                _add_run(
+                    p,
+                    strip_xml_control_chars(blk["text"]),
+                    font_name=DOCX_MONO_FONT,
+                    size_pt=8.5,
+                    color=ink,
+                )
             elif btype == "bullet":
                 if prefix_bold and not prefix_used:
-                    p_hdr = doc.add_paragraph()
-                    if indent_inches:
-                        p_hdr.paragraph_format.left_indent = Inches(indent_inches)
-                    r_hdr = p_hdr.add_run(strip_xml_control_chars(prefix_bold))
-                    r_hdr.bold = True
-                    if color:
-                        r_hdr.font.color.rgb = color
+                    _add_prefix_header(prefix_bold, indent_inches, color)
                     prefix_used = True
                 p = doc.add_paragraph(style="List Bullet")
                 if indent_inches:
@@ -1078,11 +1231,12 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
                     p.paragraph_format.left_indent = Inches(indent_inches)
                 p.paragraph_format.space_after = Pt(4)
                 if prefix_bold and not prefix_used:
-                    r_pref = p.add_run(f"{strip_xml_control_chars(prefix_bold)} ")
-                    r_pref.bold = True
-                    r_pref.font.name = "DejaVu Sans"
-                    if color:
-                        r_pref.font.color.rgb = color
+                    _add_run(
+                        p,
+                        f"{strip_xml_control_chars(prefix_bold)} ",
+                        bold=True,
+                        color=color,
+                    )
                     prefix_used = True
                 _add_inline_runs(
                     p,
@@ -1093,22 +1247,33 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
 
     # Header section
     p_title = doc.add_paragraph()
-    r_title = p_title.add_run(strip_xml_control_chars(snapshot.title))
-    r_title.bold = True
-    r_title.font.size = Pt(16)
-    r_title.font.color.rgb = ink
+    p_title.paragraph_format.space_after = Pt(4)
+    _add_run(
+        p_title,
+        strip_xml_control_chars(snapshot.title),
+        size_pt=15.0,
+        bold=True,
+        color=ink,
+    )
 
     p_sub = doc.add_paragraph()
-    r_sub = p_sub.add_run(strip_xml_control_chars(snapshot.subtitle))
-    r_sub.font.size = Pt(10.5)
-    r_sub.font.color.rgb = accent
+    p_sub.paragraph_format.space_after = Pt(6)
+    _add_run(
+        p_sub,
+        strip_xml_control_chars(snapshot.subtitle),
+        size_pt=10.0,
+        color=accent,
+    )
 
     for line in snapshot.metadata_lines:
         p_meta = doc.add_paragraph()
         p_meta.paragraph_format.space_after = Pt(2)
-        r_meta = p_meta.add_run(strip_xml_control_chars(line))
-        r_meta.font.size = Pt(9.5)
-        r_meta.font.color.rgb = muted
+        _add_run(
+            p_meta,
+            strip_xml_control_chars(line),
+            size_pt=9.0,
+            color=muted,
+        )
 
     # Questions section (Audit #27: use _append_docx_rich for EVERY field)
     for item in snapshot.questions:
@@ -1124,10 +1289,13 @@ def _render_docx(snapshot: _ExportDocumentSnapshot) -> bytes:
         p_q = doc.add_paragraph()
         p_q.paragraph_format.space_before = Pt(10)
         p_q.paragraph_format.space_after = Pt(4)
-        r_q = p_q.add_run(strip_xml_control_chars(" ".join(header_parts)))
-        r_q.bold = True
-        r_q.font.size = Pt(11)
-        r_q.font.color.rgb = ink
+        _add_run(
+            p_q,
+            strip_xml_control_chars(" ".join(header_parts)),
+            size_pt=10.5,
+            bold=True,
+            color=ink,
+        )
 
         _append_docx_rich(item.content, color=ink)
 
