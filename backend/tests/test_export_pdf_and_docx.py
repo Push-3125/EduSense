@@ -376,3 +376,49 @@ def test_render_pdf_concurrent_vietnamese_thread_safe() -> None:
             assert pdf_bytes.startswith(b"%PDF")
             assert len(pdf_bytes) > 1000
 
+
+@pytest.mark.asyncio
+async def test_export_uses_arial_font_and_a4_parity_in_pdf_and_docx() -> None:
+    """DOCX and PDF exports must share A4 layout and Arial typography (with Courier New for code)."""
+    from docx.oxml.ns import qn
+
+    owner_id, _, bank_id, _, service = _make_sample_fixture()
+    docx_payload = await service.export_question_bank(owner_id, bank_id, fmt="docx", mode="with_answers")
+    doc = DocxDocument(io.BytesIO(docx_payload.content))
+
+    section = doc.sections[0]
+    assert abs(section.page_width.cm - 21.0) < 0.05
+    assert abs(section.page_height.cm - 29.7) < 0.05
+    assert abs(section.left_margin.cm - 1.8) < 0.05
+    assert abs(section.right_margin.cm - 1.8) < 0.05
+
+    normal_rfonts = doc.styles["Normal"].element.rPr.find(qn("w:rFonts"))
+    assert normal_rfonts is not None
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        assert normal_rfonts.get(qn(attr)) == "Arial"
+
+    all_paragraphs = list(doc.paragraphs) + [
+        p for tbl in doc.tables for row in tbl.rows for cell in row.cells for p in cell.paragraphs
+    ]
+    assert len(all_paragraphs) > 0
+    for para in all_paragraphs:
+        for run in para.runs:
+            if not run.text:
+                continue
+            rfonts = run._r.rPr.find(qn("w:rFonts")) if run._r.rPr is not None else None
+            assert rfonts is not None
+            font_used = rfonts.get(qn("w:ascii"))
+            assert font_used in {"Arial", "Courier New"}
+            assert rfonts.get(qn("w:hAnsi")) == font_used
+            assert rfonts.get(qn("w:cs")) == font_used
+            assert rfonts.get(qn("w:eastAsia")) == font_used
+
+    pdf_payload = await service.export_question_bank(owner_id, bank_id, fmt="pdf", mode="with_answers")
+    reader = PdfReader(io.BytesIO(pdf_payload.content))
+    pdf_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    assert "Đề ôn tập Chương 1" in pdf_text
+    assert "₂" in pdf_text
+    assert "≤" in pdf_text
+    assert "√(x² + 1)" in pdf_text
+
+
