@@ -242,6 +242,8 @@ class AIUsageRepository:
         user_id: uuid.UUID,
         days: int = 30,
         now: datetime | None = None,
+        *,
+        exclude_non_daily_features: bool = False,
     ) -> UsageSummary:
         """Calculate aggregated usage metrics for a user within a sliding window.
 
@@ -249,6 +251,7 @@ class AIUsageRepository:
             user_id: Student/user UUID.
             days: Sliding window in days (defaults to 30, must be > 0).
             now: Optional reference timestamp (defaults to current UTC time).
+            exclude_non_daily_features: Exclude system-exempt features from totals.
 
         Returns:
             UsageSummary DTO containing aggregated tokens, requests, and cost.
@@ -262,6 +265,13 @@ class AIUsageRepository:
         current_time = now or datetime.now(UTC)
         start_time = current_time - timedelta(days=days)
 
+        conditions = [
+            AIUsageLog.user_id == user_id,
+            AIUsageLog.created_at >= start_time,
+        ]
+        if exclude_non_daily_features:
+            conditions.append(func.lower(AIUsageLog.feature).notin_(NON_DAILY_BUDGET_FEATURES))
+
         stmt = (
             select(
                 func.count(AIUsageLog.id).label("total_requests"),
@@ -274,10 +284,7 @@ class AIUsageRepository:
                     "total_cost"
                 ),
             )
-            .where(
-                AIUsageLog.user_id == user_id,
-                AIUsageLog.created_at >= start_time,
-            )
+            .where(*conditions)
         )
         result = await self.session.execute(stmt)
         row = result.one()
@@ -301,7 +308,12 @@ class AIUsageRepository:
         start_time = current_time - timedelta(days=max(1, days))
         today_start = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
 
-        totals = await self.get_user_summary(user_id=user_id, days=max(1, days), now=current_time)
+        totals = await self.get_user_summary(
+            user_id=user_id,
+            days=max(1, days),
+            now=current_time,
+            exclude_non_daily_features=True,
+        )
 
         today_stmt = select(func.coalesce(func.sum(AIUsageLog.total_tokens), 0)).where(
             AIUsageLog.user_id == user_id,
@@ -322,6 +334,7 @@ class AIUsageRepository:
             .where(
                 AIUsageLog.user_id == user_id,
                 AIUsageLog.created_at >= start_time,
+                func.lower(AIUsageLog.feature).notin_(NON_DAILY_BUDGET_FEATURES),
             )
             .group_by(AIUsageLog.feature)
             .order_by(func.sum(AIUsageLog.total_tokens).desc())
@@ -350,6 +363,7 @@ class AIUsageRepository:
             .where(
                 AIUsageLog.user_id == user_id,
                 AIUsageLog.created_at >= start_time,
+                func.lower(AIUsageLog.feature).notin_(NON_DAILY_BUDGET_FEATURES),
             )
             .group_by(prov_col)
             .order_by(func.sum(AIUsageLog.total_tokens).desc())
