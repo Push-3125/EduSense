@@ -427,6 +427,42 @@ class QuestionRepository:
             for cid in course_ids
         }
 
+    async def get_submitted_exam_presets_by_courses(
+        self,
+        user_id: uuid.UUID,
+        course_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, set[str]]:
+        """Return submitted midterm/final question bank presets grouped by course_id."""
+        if not course_ids or not getattr(self, "session", None):
+            return {}
+        from app.models.practice import PracticeAttempt
+
+        rows = (
+            await self.session.execute(
+                select(QuestionBank.course_id, QuestionBank.preset_type)
+                .join(PracticeAttempt, PracticeAttempt.question_bank_id == QuestionBank.id)
+                .where(
+                    QuestionBank.user_id == user_id,
+                    QuestionBank.course_id.in_(course_ids),
+                    QuestionBank.status == "ACTIVE",
+                    or_(
+                        QuestionBank.bank_type.is_(None),
+                        QuestionBank.bank_type != "consolidated",
+                    ),
+                    QuestionBank.preset_type.in_(["midterm", "final"]),
+                    PracticeAttempt.user_id == user_id,
+                    PracticeAttempt.status.in_(["submitted", "grading", "graded"]),
+                )
+                .distinct()
+            )
+        ).all()
+
+        presets_by_course: dict[uuid.UUID, set[str]] = {}
+        for cid, preset in rows:
+            if cid is not None and preset:
+                presets_by_course.setdefault(cid, set()).add(str(preset))
+        return presets_by_course
+
     async def update_bank_fields(
         self,
         bank_id: uuid.UUID,

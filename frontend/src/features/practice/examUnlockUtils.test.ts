@@ -7,6 +7,7 @@ import {
   EMPTY_BANK_ATTEMPT_SUMMARY,
   getCompletedBankIds,
   getExamUnlockStatus,
+  getSubmittedBankIds,
   type AttemptLike,
   type ChapterUnlockLike,
 } from './examUnlockUtils';
@@ -95,6 +96,24 @@ test('getCompletedBankIds counts submitted, grading, graded, and pending_regrade
   assert.equal(ids.has('ch-3'), true);
   assert.equal(ids.has('ch-4'), true);
   assert.equal(ids.has('ch-5'), true);
+});
+
+test('getSubmittedBankIds excludes in_progress and includes submitted, grading, graded, and pending_regrade', () => {
+  const attempts: AttemptLike[] = [
+    { bank_id: 'b-prog', status: 'in_progress', submitted_at: null },
+    { bank_id: 'b-sub', status: 'submitted' },
+    { bank_id: 'b-grad', status: 'grading' },
+    { bank_id: 'b-done', status: 'graded' },
+    { bank_id: 'b-pend', status: 'pending_regrade' },
+    { question_bank_id: 'b-ts', status: 'unknown', submitted_at: '2026-12-15T10:00:00Z' },
+  ];
+  const ids = getSubmittedBankIds(attempts);
+  assert.equal(ids.has('b-prog'), false);
+  assert.equal(ids.has('b-sub'), true);
+  assert.equal(ids.has('b-grad'), true);
+  assert.equal(ids.has('b-done'), true);
+  assert.equal(ids.has('b-pend'), true);
+  assert.equal(ids.has('b-ts'), true);
 });
 
 test('buildBankAttemptSummaryMap summarizes graded bestScore10, latestGradedAttemptId, active, and failed attempts accurately', () => {

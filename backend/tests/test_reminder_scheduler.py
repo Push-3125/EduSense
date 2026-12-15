@@ -342,6 +342,58 @@ def test_scan_upcoming_exams_in_2_days(
     assert "90 minutes" in str(email["body_text"])
 
 
+def test_scan_upcoming_study_schedule_reminder_format(
+    fake_notif_repo: FakeNotificationRepository,
+    fake_exam_repo: FakeExamRepository,
+) -> None:
+    """Manual study schedule uses self-study email wording and links to /calendar?date=..."""
+    _user, course = _build_test_user_and_course()
+    now = datetime.now(UTC)
+    target_dt = now + timedelta(days=1)
+
+    study_schedule = Exam(
+        id=uuid.uuid4(),
+        course_id=course.id,
+        title="Ôn tập Chương 3",
+        exam_at=target_dt,
+        duration_minutes=None,
+        location=None,
+        notes="Xem lại slide và bài tập mẫu",
+        is_manual_schedule=True,
+        schedule_type="study",
+    )
+    fake_exam_repo.add_exam(study_schedule, course, "student@university.edu.vn")
+
+    @asynccontextmanager
+    async def mock_async_session() -> AsyncGenerator[AsyncMock, None]:
+        session = AsyncMock()
+        yield session
+
+    enqueued: list[dict[str, object]] = []
+    fake_queue = MagicMock()
+    fake_queue.enqueue_email = MagicMock(side_effect=lambda **kw: (enqueued.append(kw), "t-study-1")[1])
+
+    with patch("app.worker.tasks.reminder_tasks.async_session_factory", side_effect=mock_async_session), \
+         patch("app.worker.tasks.reminder_tasks.ExamRepository", return_value=fake_exam_repo), \
+         patch("app.worker.tasks.reminder_tasks.NotificationRepository", return_value=fake_notif_repo), \
+         patch("app.worker.tasks.reminder_tasks.get_queue_client", return_value=fake_queue):
+
+        result = scan_upcoming_exam_reminders(days_ahead=3, run_key="run_study_1d_1")
+
+    assert result["status"] == "completed"
+    assert result["sent"] == 1
+    assert len(fake_notif_repo.notifications) == 1
+    notif = fake_notif_repo.notifications[0]
+    assert notif.title == "Study Reminder: Ôn tập Chương 3"
+    assert notif.target_url == f"/calendar?date={target_dt.date().isoformat()}"
+
+    assert len(enqueued) == 1
+    email = enqueued[0]
+    assert email["subject"] == "Study Reminder: Ôn tập Chương 3"
+    assert "N/A" not in str(email["body_text"])
+    assert "Xem lại slide và bài tập mẫu" in str(email["body_text"])
+
+
 def test_scan_upcoming_exams_in_14_days(
     fake_notif_repo: FakeNotificationRepository,
     fake_exam_repo: FakeExamRepository,

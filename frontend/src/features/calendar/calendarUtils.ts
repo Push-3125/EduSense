@@ -168,3 +168,36 @@ export function parseDateInputValue(value: string): Date | null {
   }
   return parsed;
 }
+
+export function getStartOfToday(now: Date = new Date()): Date {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+}
+
+export function filterUpcomingEvents(
+  events: CalendarEventResponse[],
+  now: Date = new Date()
+): CalendarEventResponse[] {
+  const startOfTodayMs = getStartOfToday(now).getTime();
+  return events.filter((ev) => {
+    const rawTime = ev.end_time || ev.start_time;
+    if (!rawTime) return false;
+    const ts = new Date(rawTime).getTime();
+    return !Number.isNaN(ts) && ts >= startOfTodayMs;
+  });
+}
+
+export function isManualStudyEvent(
+  ev: Pick<CalendarEventResponse, 'event_type' | 'schedule_type'>
+): boolean {
+  return ev.event_type === 'exam' && ev.schedule_type === 'study';
+}
+
+export function isUrgentCalendarExam(
+  ev: Pick<CalendarEventResponse, 'event_type' | 'schedule_type' | 'status'>
+): boolean {
+  return (
+    ev.event_type === 'exam' &&
+    ev.schedule_type !== 'study' &&
+    ev.status !== 'completed'
+  );
+}

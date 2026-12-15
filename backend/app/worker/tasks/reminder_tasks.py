@@ -123,39 +123,79 @@ def scan_upcoming_exam_reminders(
                     continue
 
                 exam_str = exam_dt.strftime("%Y-%m-%d %H:%M UTC")
-                subject = f"Exam Reminder: {exam.title}"
-                location_text = exam.location or "N/A"
-                duration_text = f"{exam.duration_minutes} minutes" if exam.duration_minutes else "N/A"
+                sched_type = getattr(exam, "schedule_type", None) or "exam"
+                if sched_type == "study":
+                    subject = f"Study Reminder: {exam.title}"
+                    notif_title = subject
+                    notif_content = (
+                        f"Self-study session '{exam.title}' for {course.name} "
+                        f"is scheduled on {exam_str}."
+                    )
+                    target_url = f"/calendar?date={exam_dt.date().isoformat()}"
+                    notes_text = f"\nNotes: {exam.notes}" if exam.notes else ""
+                    notes_html = (
+                        f"<p><strong>Notes:</strong> {html.escape(exam.notes)}</p>"
+                        if exam.notes
+                        else ""
+                    )
+                    body_text = (
+                        f"Hello,\n\n"
+                        f"This is a reminder for your self-study session '{exam.title}' "
+                        f"for course '{course.name}' scheduled on {exam_str}.{notes_text}\n\n"
+                        f"Keep up the great study habit!\n\n"
+                        f"Best regards,\nEduSense Team"
+                    )
+                    body_html = (
+                        f"<p>Hello,</p>"
+                        f"<p>This is a reminder for your self-study session "
+                        f"<strong>{html.escape(exam.title)}</strong> for course "
+                        f"<strong>{html.escape(course.name)}</strong> on "
+                        f"<strong>{exam_str}</strong>.</p>"
+                        f"{notes_html}"
+                        f"<p>Keep up the great study habit!</p>"
+                        f"<p>Best regards,<br>EduSense Team</p>"
+                    )
+                else:
+                    subject = f"Exam Reminder: {exam.title}"
+                    notif_title = subject
+                    notif_content = (
+                        f"Exam '{exam.title}' for {course.name} is scheduled on {exam_str}."
+                    )
+                    target_url = "/exams"
+                    location_text = exam.location or "N/A"
+                    duration_text = (
+                        f"{exam.duration_minutes} minutes" if exam.duration_minutes else "N/A"
+                    )
 
-                body_text = (
-                    f"Hello,\n\n"
-                    f"This is a reminder that your exam '{exam.title}' for course '{course.name}' "
-                    f"is scheduled on {exam_str}.\n"
-                    f"Location: {location_text}\n"
-                    f"Duration: {duration_text}\n\n"
-                    f"Good luck with your preparation!\n\n"
-                    f"Best regards,\nEduSense Team"
-                )
-                body_html = (
-                    f"<p>Hello,</p>"
-                    f"<p>This is a reminder that your exam <strong>{html.escape(exam.title)}</strong> "
-                    f"for course <strong>{html.escape(course.name)}</strong> is scheduled on <strong>{exam_str}</strong>.</p>"  # noqa: E501
-                    f"<p><strong>Location:</strong> {html.escape(location_text)}<br>"
-                    f"<strong>Duration:</strong> {html.escape(duration_text)}</p>"
-                    f"<p>Good luck with your preparation!</p>"
-                    f"<p>Best regards,<br>EduSense Team</p>"
-                )
+                    body_text = (
+                        f"Hello,\n\n"
+                        f"This is a reminder that your exam '{exam.title}' for course '{course.name}' "
+                        f"is scheduled on {exam_str}.\n"
+                        f"Location: {location_text}\n"
+                        f"Duration: {duration_text}\n\n"
+                        f"Good luck with your preparation!\n\n"
+                        f"Best regards,\nEduSense Team"
+                    )
+                    body_html = (
+                        f"<p>Hello,</p>"
+                        f"<p>This is a reminder that your exam <strong>{html.escape(exam.title)}</strong> "
+                        f"for course <strong>{html.escape(course.name)}</strong> is scheduled on <strong>{exam_str}</strong>.</p>"  # noqa: E501
+                        f"<p><strong>Location:</strong> {html.escape(location_text)}<br>"
+                        f"<strong>Duration:</strong> {html.escape(duration_text)}</p>"
+                        f"<p>Good luck with your preparation!</p>"
+                        f"<p>Best regards,<br>EduSense Team</p>"
+                    )
 
                 # Persist & commit dedup record BEFORE enqueueing async email (no SMTP inside DB TX)
                 await notif_repo.create(
                     user_id=course.user_id,
                     notification_type="exam_reminder",
                     category="exams",
-                    title=f"Exam Reminder: {exam.title}",
-                    content=f"Exam '{exam.title}' for {course.name} is scheduled on {exam_str}.",
+                    title=notif_title,
+                    content=notif_content,
                     channel="email",
                     deduplication_key=dedup_key,
-                    target_url="/exams",
+                    target_url=target_url,
                     status="sent",
                     sent_at=datetime.now(UTC),
                 )

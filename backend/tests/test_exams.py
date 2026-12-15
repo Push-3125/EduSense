@@ -184,6 +184,8 @@ class FakeExamRepository(ExamRepository):
         duration_minutes: int | None = None,
         location: str | None = None,
         notes: str | None = None,
+        is_manual_schedule: bool = False,
+        schedule_type: str = "exam",
     ) -> Exam:
         exam_id = uuid.uuid4()
         now = datetime.now(UTC)
@@ -195,6 +197,8 @@ class FakeExamRepository(ExamRepository):
             duration_minutes=duration_minutes,
             location=location.strip() if location else None,
             notes=notes.strip() if notes else None,
+            is_manual_schedule=is_manual_schedule,
+            schedule_type=schedule_type,
             created_at=now,
             updated_at=now,
         )
@@ -1096,3 +1100,92 @@ async def test_api_inactive_user_403(
     assert res.status_code == 403
     assert res.json()["success"] is False
     assert res.json()["error"]["code"] == "HTTP_403"
+
+
+@pytest.mark.asyncio
+async def test_api_manual_schedule_vs_system_exam_flag(
+    client: AsyncClient,
+    student_a: User,
+    fake_course_repo: FakeCourseRepository,
+    fake_exam_repo: FakeExamRepository,
+) -> None:
+    course = await fake_course_repo.create(user_id=student_a.id, name="POS 361")
+    system_exam = await fake_exam_repo.create(
+        course_id=course.id,
+        title="Thi cuối kỳ",
+        exam_at=datetime.now(UTC) + timedelta(days=5),
+        duration_minutes=60,
+        location="Thi trực tuyến trên EduSense",
+    )
+    assert system_exam.is_manual_schedule is False
+
+    headers = make_auth_header(student_a.id)
+    res = await client.post(
+        "/api/v1/exams",
+        headers=headers,
+        json={
+            "course_id": str(course.id),
+            "title": "Ôn tập nhóm Chương 2",
+            "exam_at": (datetime.now(UTC) + timedelta(days=2)).isoformat(),
+            "notes": "Mang theo giáo trình",
+        },
+    )
+    assert res.status_code == 201
+    data = res.json()["data"]
+    assert data["is_manual_schedule"] is True
+    assert data["duration_minutes"] is None
+    assert data["location"] is None
+
+    list_res = await client.get("/api/v1/exams", headers=headers)
+    assert list_res.status_code == 200
+    items_by_title = {item["title"]: item for item in list_res.json()["data"]["items"]}
+    assert items_by_title["Thi cuối kỳ"]["is_manual_schedule"] is False
+    assert items_by_title["Ôn tập nhóm Chương 2"]["is_manual_schedule"] is True
+
+
+@pytest.mark.asyncio
+async def test_api_schedule_type_study_vs_exam_and_validation(
+    client: AsyncClient,
+    student_a: User,
+    fake_course_repo: FakeCourseRepository,
+) -> None:
+    course = await fake_course_repo.create(user_id=student_a.id, name="CS101")
+    headers = make_auth_header(student_a.id)
+
+    study_res = await client.post(
+        "/api/v1/exams",
+        headers=headers,
+        json={
+            "course_id": str(course.id),
+            "title": "Tự ôn Chương 1",
+            "exam_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+            "schedule_type": "study",
+        },
+    )
+    assert study_res.status_code == 201
+    assert study_res.json()["data"]["schedule_type"] == "study"
+
+    exam_res = await client.post(
+        "/api/v1/exams",
+        headers=headers,
+        json={
+            "course_id": str(course.id),
+            "title": "Thi vấn đáp",
+            "exam_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+            "schedule_type": "exam",
+        },
+    )
+    assert exam_res.status_code == 201
+    assert exam_res.json()["data"]["schedule_type"] == "exam"
+
+    bad_res = await client.post(
+        "/api/v1/exams",
+        headers=headers,
+        json={
+            "course_id": str(course.id),
+            "title": "Invalid type",
+            "exam_at": (datetime.now(UTC) + timedelta(days=3)).isoformat(),
+            "schedule_type": "invalid",
+        },
+    )
+    assert bad_res.status_code == 422

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 from pydantic_core import PydanticCustomError
+
+ScheduleType = Literal["exam", "study"]
 
 
 class ExamCreateRequest(BaseModel):
@@ -27,6 +30,9 @@ class ExamCreateRequest(BaseModel):
     )
     notes: str | None = Field(
         default=None, description="Detailed topics, materials allowed, or instructions"
+    )
+    schedule_type: ScheduleType = Field(
+        default="exam", description="Schedule type: 'exam' or 'study'"
     )
 
     @field_validator("title")
@@ -80,6 +86,9 @@ class ExamUpdateRequest(BaseModel):
     notes: str | None = Field(
         default=None, description="Detailed topics, materials allowed, or instructions"
     )
+    schedule_type: ScheduleType | None = Field(
+        default=None, description="Schedule type: 'exam' or 'study'"
+    )
 
     @field_validator("title")
     @classmethod
@@ -123,6 +132,8 @@ class ExamData(BaseModel):
     duration_minutes: int | None = None
     location: str | None = None
     notes: str | None = None
+    is_manual_schedule: bool = False
+    schedule_type: ScheduleType = "exam"
     created_at: datetime
     updated_at: datetime
 
@@ -160,6 +171,7 @@ class ExamActionResponse(BaseModel):
 
 
 __all__ = [
+    "ScheduleType",
     "ExamCreateRequest",
     "ExamUpdateRequest",
     "ExamData",

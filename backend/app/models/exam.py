@@ -6,7 +6,18 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, func, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    func,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -39,6 +50,9 @@ class Exam(Base):
     is_manual_schedule: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=text("false"), nullable=False
     )
+    schedule_type: Mapped[str] = mapped_column(
+        String(20), default="exam", server_default=text("'exam'"), nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -49,6 +63,7 @@ class Exam(Base):
     course: Mapped["Course"] = relationship("Course", lazy="select")
 
     __table_args__ = (
+        CheckConstraint("schedule_type IN ('exam', 'study')", name="ck_exams_schedule_type"),
         Index("idx_exams_course_exam_at", "course_id", "exam_at"),
         Index("idx_exams_exam_at", "exam_at"),
     )

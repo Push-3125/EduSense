@@ -43,6 +43,8 @@ def _to_event_response(dto: CalendarEventDTO) -> CalendarEventResponse:
         priority=dto.priority,
         description=dto.description,
         color=dto.color,
+        is_manual_schedule=dto.is_manual_schedule,
+        schedule_type=dto.schedule_type,
     )
 
 

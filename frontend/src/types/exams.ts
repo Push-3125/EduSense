@@ -1,3 +1,5 @@
+export type ExamScheduleType = 'exam' | 'study';
+
 export interface ExamCreateRequest {
   course_id: string;
   title: string;
@@ -5,6 +7,7 @@ export interface ExamCreateRequest {
   duration_minutes?: number | null;
   location?: string | null;
   notes?: string | null;
+  schedule_type?: ExamScheduleType;
 }
 
 export interface ExamUpdateRequest {
@@ -14,6 +17,7 @@ export interface ExamUpdateRequest {
   duration_minutes?: number | null;
   location?: string | null;
   notes?: string | null;
+  schedule_type?: ExamScheduleType | null;
 }
 
 export interface ExamData {
@@ -24,6 +28,8 @@ export interface ExamData {
   duration_minutes?: number | null;
   location?: string | null;
   notes?: string | null;
+  is_manual_schedule?: boolean;
+  schedule_type?: ExamScheduleType;
   created_at: string;
   updated_at: string;
 }

@@ -49,6 +49,8 @@ def _to_exam_data(dto: ExamDTO) -> ExamData:
         duration_minutes=dto.duration_minutes,
         location=dto.location,
         notes=dto.notes,
+        is_manual_schedule=dto.is_manual_schedule,
+        schedule_type="study" if dto.schedule_type == "study" else "exam",
         created_at=dto.created_at,
         updated_at=dto.updated_at,
     )
@@ -75,6 +77,7 @@ async def create_exam(
             duration_minutes=payload.duration_minutes,
             location=payload.location,
             notes=payload.notes,
+            schedule_type=payload.schedule_type,
         )
     except CourseNotFoundError as exc:
         raise HTTPException(
@@ -185,6 +188,7 @@ async def update_exam(
             duration_minutes=payload.duration_minutes if "duration_minutes" in payload.model_fields_set else _UNSET,
             location=payload.location if "location" in payload.model_fields_set else _UNSET,
             notes=payload.notes if "notes" in payload.model_fields_set else _UNSET,
+            schedule_type=payload.schedule_type if "schedule_type" in payload.model_fields_set else _UNSET,
         )
     except ExamNotFoundError as exc:
         raise HTTPException(

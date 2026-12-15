@@ -1,6 +1,7 @@
 """Exam service handling exam schedule lifecycle, dates, location, and ownership isolation (US 2.7)."""
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Any
@@ -16,6 +17,35 @@ from app.repositories.exam_repo import (
 from app.services.course_service import CourseNotFoundError
 
 _UNSET: Any = object()
+VALID_SCHEDULE_TYPES: set[str] = {"exam", "study"}
+
+
+def is_exam_schedule(exam: Exam) -> bool:
+    """Return True when the schedule row represents an exam (not a manual study schedule)."""
+    return (getattr(exam, "schedule_type", None) or "exam") == "exam"
+
+
+def infer_system_exam_preset(exam: Exam) -> str | None:
+    """Infer system exam preset ('midterm' | 'final') from title when not added manually."""
+    if bool(getattr(exam, "is_manual_schedule", False)):
+        return None
+    lower_title = (getattr(exam, "title", "") or "").lower()
+    if "giữa kỳ" in lower_title:
+        return "midterm"
+    if "cuối kỳ" in lower_title:
+        return "final"
+    return None
+
+
+def is_submitted_system_exam(
+    exam: Exam,
+    submitted_presets_by_course: Mapping[uuid.UUID, set[str]],
+) -> bool:
+    """Return True if exam is a system midterm/final exam whose course preset has been submitted."""
+    preset = infer_system_exam_preset(exam)
+    if preset is None:
+        return False
+    return preset in submitted_presets_by_course.get(exam.course_id, set())
 
 
 class ExamServiceError(Exception):
@@ -43,6 +73,8 @@ class ExamDTO:
     notes: str | None
     created_at: datetime
     updated_at: datetime
+    is_manual_schedule: bool = False
+    schedule_type: str = "exam"
 
 
 class ExamService:
@@ -69,6 +101,8 @@ class ExamService:
             notes=model.notes,
             created_at=model.created_at,
             updated_at=model.updated_at,
+            is_manual_schedule=bool(getattr(model, "is_manual_schedule", False)),
+            schedule_type=(getattr(model, "schedule_type", None) or "exam"),
         )
 
     async def create_exam(
@@ -80,6 +114,8 @@ class ExamService:
         duration_minutes: int | None = None,
         location: str | None = None,
         notes: str | None = None,
+        is_manual_schedule: bool = True,
+        schedule_type: str = "exam",
     ) -> ExamDTO:
         """Create a new exam under an authenticated user's course.
 
@@ -117,6 +153,8 @@ class ExamService:
             raise ExamValidationError("Exam location cannot exceed 255 characters.")
 
         clean_notes = notes.strip() if notes else None
+        if schedule_type not in VALID_SCHEDULE_TYPES:
+            raise ExamValidationError("Schedule type must be 'exam' or 'study'.")
 
         exam = await self.exam_repo.create(
             course_id=course_id,
@@ -125,6 +163,8 @@ class ExamService:
             duration_minutes=duration_minutes,
             location=clean_location,
             notes=clean_notes,
+            is_manual_schedule=is_manual_schedule,
+            schedule_type=schedule_type,
         )
         return self._to_dto(exam)
 
@@ -201,6 +241,7 @@ class ExamService:
         duration_minutes: int | None = _UNSET,
         location: str | None = _UNSET,
         notes: str | None = _UNSET,
+        schedule_type: str | None = _UNSET,
     ) -> ExamDTO:
         """Update an existing exam with partial changes, validating student ownership.
 
@@ -270,6 +311,11 @@ class ExamService:
             clean_notes = notes.strip() if notes else None
             updates["notes"] = clean_notes
 
+        if schedule_type is not _UNSET:
+            if schedule_type not in VALID_SCHEDULE_TYPES:
+                raise ExamValidationError("Schedule type must be 'exam' or 'study'.")
+            updates["schedule_type"] = schedule_type
+
         if updates:
             exam = await self.exam_repo.update(exam, **updates)
 
@@ -305,6 +351,7 @@ def get_exam_service(
 
 __all__ = [
     "_UNSET",
+    "VALID_SCHEDULE_TYPES",
     "CourseNotFoundError",
     "ExamDTO",
     "ExamNotFoundError",
@@ -312,4 +359,7 @@ __all__ = [
     "ExamServiceError",
     "ExamValidationError",
     "get_exam_service",
+    "infer_system_exam_preset",
+    "is_exam_schedule",
+    "is_submitted_system_exam",
 ]

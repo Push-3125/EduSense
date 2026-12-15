@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import {
   Clock,
   ChevronLeft,
@@ -27,6 +28,7 @@ import {
   getWeekApiBounds,
   getWeekDays,
   getWeekStart,
+  isManualStudyEvent,
   isSameWeek,
   matchEventToDayAndSlot,
   parseDateInputValue,
@@ -53,6 +55,7 @@ function formatShortEventDescription(description?: string | null): string | null
 // Helper lấy màu hiển thị ưu tiên color từ API; nếu null mới dùng màu mặc định theo loại
 function getEventColor(ev: CalendarEventResponse): string {
   if (ev.color) return ev.color;
+  if (isManualStudyEvent(ev)) return '#8B5CF6';
   switch (ev.event_type) {
     case 'class_session':
       return '#7C3AED';
@@ -65,13 +68,29 @@ function getEventColor(ev: CalendarEventResponse): string {
   }
 }
 
+const route = useRoute();
 const uiStore = useUIStore();
 const viewMode = ref<'table' | 'list'>('table');
 const filterType = ref<
   'all' | 'class_session' | 'exam' | 'study_plan_item'
 >('all');
 const selectedEvent = ref<CalendarEventResponse | null>(null);
-const selectedDate = ref<Date>(new Date());
+const resolveInitialSelectedDate = (): Date => {
+  const qDate = typeof route.query.date === 'string' ? route.query.date : '';
+  return parseDateInputValue(qDate) ?? new Date();
+};
+const selectedDate = ref<Date>(resolveInitialSelectedDate());
+
+watch(
+  () => route.query.date,
+  (nextDate) => {
+    if (typeof nextDate !== 'string') return;
+    const parsed = parseDateInputValue(nextDate);
+    if (parsed) {
+      selectedDate.value = parsed;
+    }
+  }
+);
 
 const today = new Date();
 const weekStart = computed(() => getWeekStart(selectedDate.value));
@@ -114,11 +133,17 @@ onUnmounted(() => {
 
 const allEvents = computed(() => calendarData.value?.events ?? []);
 
-// Lọc theo loại sự kiện (hỗ trợ đủ 4 event_type) và sắp xếp theo thời gian bắt đầu
+// Lọc theo loại sự kiện và sắp xếp theo thời gian bắt đầu
 const filteredEvents = computed(() =>
   allEvents.value
     .filter((ev) => {
       if (filterType.value === 'all') return true;
+      if (filterType.value === 'exam') {
+        return ev.event_type === 'exam' && !isManualStudyEvent(ev);
+      }
+      if (filterType.value === 'study_plan_item') {
+        return ev.event_type === 'study_plan_item' || isManualStudyEvent(ev);
+      }
       return ev.event_type === filterType.value;
     })
     .slice()
@@ -128,8 +153,11 @@ const filteredEvents = computed(() =>
 const getEventsInCell = (dateKey: string, slotId: (typeof TIME_SLOTS)[number]['id']) =>
   filteredEvents.value.filter((ev) => matchEventToDayAndSlot(ev, dateKey, slotId));
 
-const getEventTypeBadgeMeta = (type: string) => {
-  switch (type) {
+const getEventTypeBadgeMeta = (ev: CalendarEventResponse) => {
+  if (isManualStudyEvent(ev)) {
+    return { variant: 'lavender' as const, label: 'Tự ôn tập' };
+  }
+  switch (ev.event_type) {
     case 'class_session':
       return { variant: 'lavender' as const, label: 'Lớp học' };
     case 'exam':
@@ -137,7 +165,7 @@ const getEventTypeBadgeMeta = (type: string) => {
     case 'study_plan_item':
       return { variant: 'primary' as const, label: 'Chặng ôn tập' };
     default:
-      return { variant: 'neutral' as const, label: type };
+      return { variant: 'neutral' as const, label: ev.event_type };
   }
 };
 
@@ -430,11 +458,13 @@ const formatDateVN = (iso: string) => new Date(iso).toLocaleDateString('vi-VN');
                     }"
                     :class="[
                       'group relative p-2 rounded-xl border text-left cursor-pointer transition-all duration-150 hover:shadow-md hover:-translate-y-0.5 min-w-0',
-                      ev.event_type === 'exam'
-                        ? 'bg-error-container border-error-border hover:border-error'
-                        : ev.event_type === 'study_plan_item'
-                          ? 'bg-primary-container/80 border-primary-border hover:border-primary'
-                          : 'bg-tertiary-container border-primary-border hover:border-primary',
+                      isManualStudyEvent(ev)
+                        ? 'bg-primary-container/60 border-primary-border hover:border-primary'
+                        : ev.event_type === 'exam'
+                          ? 'bg-error-container border-error-border hover:border-error'
+                          : ev.event_type === 'study_plan_item'
+                            ? 'bg-primary-container/80 border-primary-border hover:border-primary'
+                            : 'bg-tertiary-container border-primary-border hover:border-primary',
                     ]"
                     @click="selectedEvent = ev"
                   >
@@ -464,7 +494,7 @@ const formatDateVN = (iso: string) => new Date(iso).toLocaleDateString('vi-VN');
                       </span>
 
                       <GraduationCap
-                        v-if="ev.event_type === 'exam'"
+                        v-if="ev.event_type === 'exam' && !isManualStudyEvent(ev)"
                         class="w-3.5 h-3.5 text-error shrink-0"
                       />
                       <Sparkles
@@ -525,7 +555,7 @@ const formatDateVN = (iso: string) => new Date(iso).toLocaleDateString('vi-VN');
         <div class="flex items-start gap-4">
           <div class="shrink-0 mt-1">
             <GraduationCap
-              v-if="ev.event_type === 'exam'"
+              v-if="ev.event_type === 'exam' && !isManualStudyEvent(ev)"
               class="w-7 h-7 text-error"
               :stroke-width="2.2"
             />
@@ -552,8 +582,8 @@ const formatDateVN = (iso: string) => new Date(iso).toLocaleDateString('vi-VN');
           </div>
         </div>
 
-        <Badge :variant="getEventTypeBadgeMeta(ev.event_type).variant">
-          {{ getEventTypeBadgeMeta(ev.event_type).label }}
+        <Badge :variant="getEventTypeBadgeMeta(ev).variant">
+          {{ getEventTypeBadgeMeta(ev).label }}
         </Badge>
       </Card>
     </div>
@@ -587,8 +617,8 @@ const formatDateVN = (iso: string) => new Date(iso).toLocaleDateString('vi-VN');
           <div class="flex items-start justify-between gap-3">
             <div>
               <div class="mb-1.5">
-                <Badge :variant="getEventTypeBadgeMeta(selectedEvent.event_type).variant">
-                  {{ getEventTypeBadgeMeta(selectedEvent.event_type).label }}
+                <Badge :variant="getEventTypeBadgeMeta(selectedEvent).variant">
+                  {{ getEventTypeBadgeMeta(selectedEvent).label }}
                 </Badge>
               </div>
               <h3 class="text-lg font-bold text-text-primary leading-snug">

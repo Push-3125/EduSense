@@ -28,6 +28,8 @@ class ExamRepository:
         duration_minutes: int | None = None,
         location: str | None = None,
         notes: str | None = None,
+        is_manual_schedule: bool = False,
+        schedule_type: str = "exam",
     ) -> Exam:
         """Create and persist a new exam record.
 
@@ -38,6 +40,8 @@ class ExamRepository:
             duration_minutes: Optional duration in minutes.
             location: Optional exam location (classroom, hall, or URL).
             notes: Optional notes or instructions.
+            is_manual_schedule: True when added manually by student.
+            schedule_type: 'exam' or 'study'.
 
         Returns:
             The created Exam instance.
@@ -49,6 +53,8 @@ class ExamRepository:
             duration_minutes=duration_minutes,
             location=location.strip() if location else None,
             notes=notes.strip() if notes else None,
+            is_manual_schedule=is_manual_schedule,
+            schedule_type=schedule_type,
         )
         self.session.add(exam)
         await self.session.flush()
@@ -153,6 +159,7 @@ class ExamRepository:
             "location",
             "notes",
             "is_manual_schedule",
+            "schedule_type",
         }
         for key, value in kwargs.items():
             if key in allowed_fields:

@@ -17,6 +17,7 @@ from app.repositories.exam_repo import (
     ExamRepository,
     get_exam_repo,
 )
+from app.repositories.question_repo import QuestionRepository, get_question_repo
 from app.repositories.schedule_repo import (
     ClassSchedule,
     ClassSession,
@@ -28,6 +29,7 @@ from app.repositories.study_plan_repo import (
     get_study_plan_repo,
 )
 from app.services.course_service import CourseNotFoundError
+from app.services.exam_service import is_submitted_system_exam
 
 VALID_EVENT_TYPES: set[str] = {"class_session", "exam", "study_plan_item"}
 
@@ -58,6 +60,8 @@ class CalendarEventDTO:
     description: str | None = None
     color: str | None = None
     item_type: str | None = None
+    is_manual_schedule: bool = False
+    schedule_type: str | None = None
 
     def __post_init__(self) -> None:
         if self.item_type is None:
@@ -86,12 +90,14 @@ class CalendarService:
         schedule_repo: ScheduleRepository,
         study_plan_repo: StudyPlanRepository | None = None,
         study_plan_service: Any | None = None,
+        question_repo: QuestionRepository | None = None,
     ) -> None:
         self.course_repo = course_repo
         self.exam_repo = exam_repo
         self.schedule_repo = schedule_repo
         self.study_plan_repo = study_plan_repo
         self.study_plan_service = study_plan_service
+        self.question_repo = question_repo
 
     async def get_aggregated_calendar(
         self,
@@ -271,6 +277,21 @@ class CalendarService:
                     if from_dt <= (e.exam_at if e.exam_at.tzinfo else e.exam_at.replace(tzinfo=UTC)) <= to_dt
                 ]
 
+            submitted_presets_by_course: dict[uuid.UUID, set[str]] = {}
+            if (
+                exams
+                and self.question_repo is not None
+                and hasattr(self.question_repo, "get_submitted_exam_presets_by_courses")
+            ):
+                exam_course_ids = list({e.course_id for e in exams if e.course_id in courses_map})
+                if exam_course_ids:
+                    submitted_presets_by_course = (
+                        await self.question_repo.get_submitted_exam_presets_by_courses(
+                            user_id=user_id,
+                            course_ids=exam_course_ids,
+                        )
+                    )
+
             for e in exams:
                 e_at = e.exam_at if e.exam_at.tzinfo else e.exam_at.replace(tzinfo=UTC)
                 if not (from_dt <= e_at <= to_dt):
@@ -288,6 +309,9 @@ class CalendarService:
                     if e.duration_minutes is not None
                     else None
                 )
+                sched_type = getattr(e, "schedule_type", None) or "exam"
+                is_manual = bool(getattr(e, "is_manual_schedule", False))
+                is_submitted = is_submitted_system_exam(e, submitted_presets_by_course)
 
                 aggregated_events.append(
                     CalendarEventDTO(
@@ -300,9 +324,12 @@ class CalendarService:
                         start_time=e_at,
                         end_time=e_end,
                         location=e.location,
-                        status=None,
+                        status="completed" if is_submitted else None,
                         priority=None,
                         description=e.notes,
+                        color="#8B5CF6" if sched_type == "study" else None,
+                        is_manual_schedule=is_manual,
+                        schedule_type=sched_type,
                     )
                 )
 
@@ -386,6 +413,7 @@ def get_calendar_service(
     exam_repo: Annotated[ExamRepository, Depends(get_exam_repo)],
     schedule_repo: Annotated[ScheduleRepository, Depends(get_schedule_repo)],
     study_plan_repo: Annotated[StudyPlanRepository, Depends(get_study_plan_repo)],
+    question_repo: Annotated[QuestionRepository, Depends(get_question_repo)],
 ) -> CalendarService:
     """FastAPI dependency provider for CalendarService."""
     return CalendarService(
@@ -393,6 +421,7 @@ def get_calendar_service(
         exam_repo=exam_repo,
         schedule_repo=schedule_repo,
         study_plan_repo=study_plan_repo,
+        question_repo=question_repo,
     )
 
 

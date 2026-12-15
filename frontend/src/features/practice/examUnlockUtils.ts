@@ -164,6 +164,25 @@ export function getCompletedBankIds(
   return ids;
 }
 
+export function getSubmittedBankIds(
+  attempts: AttemptLike[] | undefined | null,
+): Set<string> {
+  const ids = new Set<string>();
+  if (!Array.isArray(attempts)) return ids;
+  for (const attempt of attempts) {
+    const bId = attempt?.bank_id ?? attempt?.question_bank_id;
+    if (!bId) continue;
+    const isSubmittedStatus = Boolean(
+      attempt?.status && COMPLETED_ATTEMPT_STATUSES.has(attempt.status),
+    );
+    const hasSubmittedTimestamp = Boolean(attempt?.submitted_at);
+    if (isSubmittedStatus || hasSubmittedTimestamp) {
+      ids.add(bId);
+    }
+  }
+  return ids;
+}
+
 function isChapterSummarized(ch: ChapterUnlockLike): boolean {
   if (ch.has_summary === true) return true;
   return ch.status === 'completed' || ch.status === 'ready';

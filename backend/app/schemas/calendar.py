@@ -52,6 +52,14 @@ class CalendarEventResponse(BaseModel):
         default=None,
         description="Alias for event_type",
     )
+    is_manual_schedule: bool = Field(
+        default=False,
+        description="True when schedule entry was manually added by the student",
+    )
+    schedule_type: str | None = Field(
+        default=None,
+        description="Schedule sub-type for exam entries: 'exam' or 'study'",
+    )
 
 
 class CalendarData(BaseModel):

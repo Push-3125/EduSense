@@ -2,11 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addDays,
+  filterUpcomingEvents,
   formatWeekRangeLabel,
   getWeekApiBounds,
   getWeekDays,
   getWeekStart,
+  isManualStudyEvent,
   isSameWeek,
+  isUrgentCalendarExam,
   matchEventToDayAndSlot,
   parseDateInputValue,
   toLocalDateKey,
@@ -81,4 +84,79 @@ test('parseDateInputValue and getWeekApiBounds handle valid and invalid dates', 
 
   const bounds = getWeekApiBounds(getWeekStart(parsed));
   assert.ok(new Date(bounds.from_date) < new Date(bounds.to_date));
+});
+
+test('filterUpcomingEvents excludes past-day events and keeps today and future events', () => {
+  const now = new Date(2026, 11, 15, 18, 0, 0);
+  const events: CalendarEventResponse[] = [
+    {
+      id: 'past-13',
+      event_type: 'study_plan_item',
+      title: 'CN 13/12',
+      start_time: new Date(2026, 11, 13, 15, 6).toISOString(),
+      end_time: new Date(2026, 11, 13, 15, 51).toISOString(),
+    },
+    {
+      id: 'today-15',
+      event_type: 'study_plan_item',
+      title: 'Hôm nay 15/12',
+      start_time: new Date(2026, 11, 15, 8, 0).toISOString(),
+      end_time: new Date(2026, 11, 15, 9, 0).toISOString(),
+    },
+    {
+      id: 'future-19',
+      event_type: 'exam',
+      title: 'Lịch ngày 19/12',
+      start_time: new Date(2026, 11, 19, 8, 30).toISOString(),
+    },
+  ];
+
+  const upcoming = filterUpcomingEvents(events, now);
+  assert.deepEqual(
+    upcoming.map((e) => e.id),
+    ['today-15', 'future-19']
+  );
+});
+
+test('isManualStudyEvent and isUrgentCalendarExam separate study schedules and submitted exams', () => {
+  const manualStudy: CalendarEventResponse = {
+    id: 'study-1',
+    event_type: 'exam',
+    schedule_type: 'study',
+    is_manual_schedule: true,
+    title: 'Tự ôn Chương 2',
+    start_time: new Date(2026, 11, 16, 8, 30).toISOString(),
+  };
+  const completedSystemExam: CalendarEventResponse = {
+    id: 'sys-done',
+    event_type: 'exam',
+    schedule_type: 'exam',
+    is_manual_schedule: false,
+    status: 'completed',
+    title: 'Thi Giữa kỳ: Môn A',
+    start_time: new Date(2026, 11, 18, 8, 30).toISOString(),
+  };
+  const upcomingSystemExam: CalendarEventResponse = {
+    id: 'sys-open',
+    event_type: 'exam',
+    schedule_type: 'exam',
+    is_manual_schedule: false,
+    title: 'Thi Cuối kỳ: Môn A',
+    start_time: new Date(2026, 11, 20, 8, 30).toISOString(),
+  };
+  const manualExam: CalendarEventResponse = {
+    id: 'manual-exam',
+    event_type: 'exam',
+    schedule_type: 'exam',
+    is_manual_schedule: true,
+    title: 'Thi nói tiếng Anh',
+    start_time: new Date(2026, 11, 17, 9, 0).toISOString(),
+  };
+
+  assert.equal(isManualStudyEvent(manualStudy), true);
+  assert.equal(isManualStudyEvent(manualExam), false);
+  assert.equal(isUrgentCalendarExam(manualStudy), false);
+  assert.equal(isUrgentCalendarExam(completedSystemExam), false);
+  assert.equal(isUrgentCalendarExam(upcomingSystemExam), true);
+  assert.equal(isUrgentCalendarExam(manualExam), true);
 });

@@ -309,6 +309,8 @@ class FakeExamRepository(ExamRepository):
         duration_minutes: int | None = None,
         location: str | None = None,
         notes: str | None = None,
+        is_manual_schedule: bool = False,
+        schedule_type: str = "exam",
     ) -> Exam:
         e_id = uuid.uuid4()
         now = datetime.now(UTC)
@@ -320,6 +322,8 @@ class FakeExamRepository(ExamRepository):
             duration_minutes=duration_minutes,
             location=location,
             notes=notes,
+            is_manual_schedule=is_manual_schedule,
+            schedule_type=schedule_type,
             created_at=now,
             updated_at=now,
         )
@@ -1684,3 +1688,52 @@ def test_question_bank_dto_resolves_chapter_id_from_matching_questions() -> None
     practice_multi = PracticeQuestionBankDTO.from_bank_dto(dto_multi)
     assert dto_multi.chapter_id is None
     assert practice_multi.chapter_id is None
+
+
+@pytest.mark.asyncio
+async def test_manual_study_schedule_and_submitted_exam_do_not_trigger_urgent_risk(
+    fake_progress_repo: FakeProgressRepository,
+    fake_course_repo: FakeCourseRepository,
+    fake_plan_repo: FakeStudyPlanRepository,
+    fake_exam_repo: FakeExamRepository,
+    student_a: User,
+) -> None:
+    """Manual study schedule and already-submitted system exams must not trigger at_risk or urgent count."""
+    now = datetime.now(UTC)
+    course = await fake_course_repo.create(
+        user_id=student_a.id, name="Algorithm Design", course_code="ALG201"
+    )
+    await fake_exam_repo.create(
+        course_id=course.id,
+        title="Ôn tập Chương 1",
+        exam_at=now + timedelta(days=2),
+        is_manual_schedule=True,
+        schedule_type="study",
+    )
+    await fake_exam_repo.create(
+        course_id=course.id,
+        title="Thi Giữa kỳ: Algorithm Design",
+        exam_at=now + timedelta(days=3),
+        is_manual_schedule=False,
+        schedule_type="exam",
+    )
+
+    class _FakeSubmittedQuestionRepo:
+        async def get_submitted_exam_presets_by_courses(
+            self, user_id: uuid.UUID, course_ids: list[uuid.UUID]
+        ) -> dict[uuid.UUID, set[str]]:
+            return {course.id: {"midterm"}}
+
+    service = ProgressService(
+        progress_repo=fake_progress_repo,
+        course_repo=fake_course_repo,
+        study_plan_repo=fake_plan_repo,
+        exam_repo=fake_exam_repo,
+        question_repo=_FakeSubmittedQuestionRepo(),  # type: ignore[arg-type]
+    )
+
+    dashboard = await service.get_dashboard(user_id=student_a.id)
+    assert dashboard.upcoming_urgent_deadlines == 0
+    assert dashboard.at_risk_count == 0
+    assert dashboard.courses[0].risk_status == "on_track"
+    assert dashboard.courses[0].mastery_status == "not_started"

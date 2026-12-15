@@ -203,6 +203,8 @@ class FakeExamRepository(ExamRepository):
         duration_minutes: int | None = None,
         location: str | None = None,
         notes: str | None = None,
+        is_manual_schedule: bool = False,
+        schedule_type: str = "exam",
     ) -> Exam:
         exam_id = uuid.uuid4()
         now = datetime.now(UTC)
@@ -214,6 +216,8 @@ class FakeExamRepository(ExamRepository):
             duration_minutes=duration_minutes,
             location=location.strip() if location else None,
             notes=notes.strip() if notes else None,
+            is_manual_schedule=is_manual_schedule,
+            schedule_type=schedule_type,
             created_at=now,
             updated_at=now,
         )
@@ -1065,3 +1069,66 @@ async def test_api_calendar_inactive_user_403(
     response = await client.get("/api/v1/calendar", headers=headers)
     assert response.status_code == 403
     assert response.json()["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_calendar_study_schedule_and_submitted_system_exam(
+    fake_course_repo: FakeCourseRepository,
+    fake_exam_repo: FakeExamRepository,
+    fake_schedule_repo: FakeScheduleRepository,
+    student_a: User,
+) -> None:
+    """Manual study schedule gets color=#8B5CF6; submitted system exam stays on calendar with status='completed'."""
+    course = await fake_course_repo.create(
+        user_id=student_a.id,
+        name="Databases",
+        course_code="DB101",
+    )
+
+    class _FakeQuestionRepo:
+        async def get_submitted_exam_presets_by_courses(
+            self, user_id: uuid.UUID, course_ids: list[uuid.UUID]
+        ) -> dict[uuid.UUID, set[str]]:
+            return {course.id: {"midterm"}}
+
+    service = CalendarService(
+        course_repo=fake_course_repo,
+        exam_repo=fake_exam_repo,
+        schedule_repo=fake_schedule_repo,
+        question_repo=_FakeQuestionRepo(),  # type: ignore[arg-type]
+    )
+
+    await fake_exam_repo.create(
+        course_id=course.id,
+        title="Ôn tập Chương 2",
+        exam_at=datetime(2026, 10, 12, 9, 0, tzinfo=UTC),
+        is_manual_schedule=True,
+        schedule_type="study",
+    )
+    await fake_exam_repo.create(
+        course_id=course.id,
+        title="Thi Giữa kỳ: Databases",
+        exam_at=datetime(2026, 10, 14, 8, 30, tzinfo=UTC),
+        duration_minutes=60,
+        is_manual_schedule=False,
+        schedule_type="exam",
+    )
+
+    res = await service.get_aggregated_calendar(
+        user_id=student_a.id,
+        from_date=datetime(2026, 10, 1, 0, 0, tzinfo=UTC),
+        to_date=datetime(2026, 10, 31, 23, 59, tzinfo=UTC),
+    )
+    assert res.total_events == 2
+    by_title = {ev.title: ev for ev in res.events}
+
+    study_ev = by_title["Ôn tập Chương 2"]
+    assert study_ev.schedule_type == "study"
+    assert study_ev.is_manual_schedule is True
+    assert study_ev.color == "#8B5CF6"
+    assert study_ev.status is None
+
+    midterm_ev = by_title["Thi Giữa kỳ: Databases"]
+    assert midterm_ev.schedule_type == "exam"
+    assert midterm_ev.is_manual_schedule is False
+    assert midterm_ev.status == "completed"

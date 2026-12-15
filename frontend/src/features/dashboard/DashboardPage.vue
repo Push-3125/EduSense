@@ -27,6 +27,12 @@ import { getDeadlineUrgency } from './urgencyUtils';
 import WeaknessRemediationCard from '../practice/components/WeaknessRemediationCard.vue';
 import { EDUSENSE_3D_ASSETS } from '../../components/ui/edusenseAssets';
 import { formatChapterDisplayText } from '../../utils/chapterTitle';
+import {
+  filterUpcomingEvents,
+  isManualStudyEvent,
+  isUrgentCalendarExam,
+  toLocalDateKey,
+} from '../calendar/calendarUtils';
 
 const authStore = useAuthStore();
 const uiStore = useUIStore();
@@ -96,11 +102,12 @@ const upcomingUrgentCount = computed(() =>
     : 0,
 );
 const calendarEvents = computed(() => calendarData.value?.events ?? []);
+const upcomingCalendarEvents = computed(() => filterUpcomingEvents(calendarEvents.value));
 
 const urgentEvents = computed(() =>
-  calendarEvents.value.filter((e) => e.event_type === 'exam'),
+  upcomingCalendarEvents.value.filter(isUrgentCalendarExam),
 );
-const upcomingEvents = computed(() => calendarEvents.value.slice(0, 3));
+const upcomingEvents = computed(() => upcomingCalendarEvents.value.slice(0, 3));
 
 const formatShortDate = (iso: string) =>
   new Date(iso).toLocaleDateString('vi-VN', {
@@ -333,7 +340,7 @@ const formatShortDate = (iso: string) =>
           <div>
             <p class="text-xs text-[#64748B] font-semibold">Lịch học</p>
             <p class="text-lg font-extrabold text-[#334155] mt-0.5 tabular-nums">
-              {{ calendarEvents.length }} sự kiện
+              {{ upcomingCalendarEvents.length }} sự kiện
             </p>
           </div>
         </div>
@@ -489,7 +496,13 @@ const formatShortDate = (iso: string) =>
               v-for="ev in urgentEvents"
               v-else
               :key="ev.id"
-              :to="ev.event_type === 'exam' ? '/exams' : '/calendar'"
+              :to="
+                ev.is_manual_schedule && ev.start_time
+                  ? `/calendar?date=${toLocalDateKey(new Date(ev.start_time))}`
+                  : ev.event_type === 'exam'
+                    ? '/exams'
+                    : '/calendar'
+              "
               :title="getDeadlineUrgency(ev.start_time, ev.status).label"
               class="flex items-center gap-3.5 p-3.5 rounded-xl border border-[#E5E7EB] hover:border-[#7C3AED]/50 bg-[#F8FAFC]/40 hover:bg-white transition-all group"
             >
@@ -537,7 +550,7 @@ const formatShortDate = (iso: string) =>
               v-for="ev in upcomingEvents"
               v-else
               :key="ev.id"
-              to="/calendar"
+              :to="ev.start_time ? `/calendar?date=${toLocalDateKey(new Date(ev.start_time))}` : '/calendar'"
               class="flex items-start justify-between gap-3 p-3 rounded-xl border border-[#E5E7EB] hover:border-[#7C3AED]/40 hover:bg-[#F8FAFC] transition-all group"
             >
               <div class="min-w-0 flex-1">
@@ -558,17 +571,25 @@ const formatShortDate = (iso: string) =>
                 </p>
               </div>
               <Badge
-                :variant="ev.event_type === 'exam' ? 'danger' : 'lavender'"
+                :variant="
+                  isManualStudyEvent(ev)
+                    ? 'lavender'
+                    : ev.event_type === 'exam'
+                      ? 'danger'
+                      : 'lavender'
+                "
                 class="shrink-0 whitespace-nowrap"
               >
                 {{
                   ev.event_type === 'class_session'
                     ? 'Lớp'
-                    : ev.event_type === 'exam'
-                      ? 'Thi'
-                      : ev.event_type === 'study_plan_item'
-                        ? 'Chặng ôn'
-                        : 'Bài tập'
+                    : isManualStudyEvent(ev)
+                      ? 'Tự ôn tập'
+                      : ev.event_type === 'exam'
+                        ? 'Thi'
+                        : ev.event_type === 'study_plan_item'
+                          ? 'Chặng ôn'
+                          : 'Bài tập'
                 }}
               </Badge>
             </RouterLink>

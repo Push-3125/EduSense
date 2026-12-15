@@ -13,6 +13,8 @@ export interface CalendarEventResponse {
   description?: string | null;
   color?: string | null;
   item_type?: string | null;
+  is_manual_schedule?: boolean;
+  schedule_type?: 'exam' | 'study' | null;
 }
 
 export interface CalendarData {

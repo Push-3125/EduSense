@@ -255,13 +255,13 @@ const isNavActive = (prefix: string) => {
 
           <RouterLink
             to="/calendar"
-            :class="`hidden xl:flex h-16 px-3.5 2xl:px-4.5 flex items-center gap-2 2xl:gap-2.5 text-sm 2xl:text-[15px] font-bold tracking-tight transition-colors border-b-2 whitespace-nowrap ${
+            :class="`h-16 px-2 lg:px-2.5 xl:px-3.5 2xl:px-4.5 flex items-center gap-1.5 xl:gap-2 2xl:gap-2.5 text-xs xl:text-sm 2xl:text-[15px] font-bold tracking-tight transition-colors border-b-2 whitespace-nowrap ${
               isNavActive('/calendar')
                 ? 'text-primary-text border-primary'
                 : 'text-text-secondary hover:text-primary-text border-transparent'
             }`"
           >
-            <Calendar class="w-[18px] h-[18px] 2xl:w-5 2xl:h-5 shrink-0" :stroke-width="2.2" aria-hidden="true" />
+            <Calendar class="w-4 h-4 xl:w-[18px] xl:h-[18px] 2xl:w-5 2xl:h-5 shrink-0" :stroke-width="2.2" aria-hidden="true" />
             <span>Thời khóa biểu</span>
           </RouterLink>
 
@@ -349,13 +349,6 @@ const isNavActive = (prefix: string) => {
               >
                 <GraduationCap class="w-5 h-5 text-text-secondary" :stroke-width="2.2" aria-hidden="true" />
                 <span>Lịch kiểm tra trực tuyến</span>
-              </RouterLink>
-              <RouterLink
-                to="/calendar"
-                class="flex xl:hidden items-center gap-3 px-3 py-2 rounded-xl text-xs font-semibold text-text-primary hover:bg-surface-container hover:text-primary-text"
-              >
-                <Calendar class="w-5 h-5 text-text-secondary" :stroke-width="2.2" aria-hidden="true" />
-                <span>Thời khóa biểu</span>
               </RouterLink>
             </div>
           </div>

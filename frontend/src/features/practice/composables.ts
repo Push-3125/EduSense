@@ -51,14 +51,19 @@ export function useAttemptDetail(
 ) {
   const queryClient = useQueryClient();
   const resolvedId = computed(() => toValue(attemptId));
+  const notifiedGradedAttemptIds = new Set<string>();
 
   return useQuery({
     queryKey: computed(() => ['practice', 'attempt', resolvedId.value]),
     queryFn: async () => {
       if (!resolvedId.value) return null;
       const data = await practiceApi.getAttempt(resolvedId.value);
-      if (data && data.graded_at) {
+      if (data && data.graded_at && !notifiedGradedAttemptIds.has(resolvedId.value)) {
+        notifiedGradedAttemptIds.add(resolvedId.value);
         void queryClient.invalidateQueries({ queryKey: ['notifications', 'unread-count'] });
+        void queryClient.invalidateQueries({ queryKey: ['progress'] });
+        void queryClient.invalidateQueries({ queryKey: ['exams'] });
+        void queryClient.invalidateQueries({ queryKey: ['calendar'] });
       }
       return data;
     },
@@ -121,6 +126,9 @@ export function useSubmitAttempt() {
         queryKey: ['practice', 'attempt', variables.attemptId],
       });
       void queryClient.invalidateQueries({ queryKey: ['practice', 'attempts'] });
+      void queryClient.invalidateQueries({ queryKey: ['progress'] });
+      void queryClient.invalidateQueries({ queryKey: ['exams'] });
+      void queryClient.invalidateQueries({ queryKey: ['calendar'] });
       if (data && data.graded_at) {
         void queryClient.invalidateQueries({ queryKey: ['notifications', 'unread-count'] });
       }

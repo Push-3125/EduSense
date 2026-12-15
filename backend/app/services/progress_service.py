@@ -36,6 +36,7 @@ from app.repositories.study_plan_repo import (
     StudyPlanRepository,
     get_study_plan_repo,
 )
+from app.services.exam_service import is_exam_schedule, is_submitted_system_exam
 
 
 class ProgressServiceError(Exception):
@@ -217,6 +218,7 @@ class ProgressService:
             <= (e.exam_at if e.exam_at.tzinfo else e.exam_at.replace(tzinfo=UTC))
             <= seven_days_later
             for e in exams
+            if is_exam_schedule(e)
         )
 
         # DB risk_status strictly obeys ck_course_progress_risk ('on_track', 'at_risk', 'overdue')
@@ -271,6 +273,21 @@ class ProgressService:
         exams_map = await self.exam_repo.list_upcoming_by_courses(
             user_id=user_id, course_ids=[course_id], from_dt=now
         )
+        submitted_presets_by_course: dict[uuid.UUID, set[str]] = {}
+        if self.question_repo is not None and hasattr(
+            self.question_repo, "get_submitted_exam_presets_by_courses"
+        ):
+            submitted_presets_by_course = (
+                await self.question_repo.get_submitted_exam_presets_by_courses(
+                    user_id=user_id, course_ids=[course_id]
+                )
+            )
+        active_exams = [
+            e
+            for e in exams_map.get(course_id, [])
+            if is_exam_schedule(e)
+            and not is_submitted_system_exam(e, submitted_presets_by_course)
+        ]
         practice_counts_map: Mapping[uuid.UUID, CoursePracticeStats | tuple[int, int]] = {}
         if self.question_repo is not None and hasattr(
             self.question_repo, "get_practice_completion_by_courses"
@@ -283,7 +300,7 @@ class ProgressService:
             user_id=user_id,
             course=course,
             study_counts=study_counts_map.get(course_id, (0, 0)),
-            exams=exams_map.get(course_id, []),
+            exams=active_exams,
             now=now,
             seven_days_later=seven_days_later,
             practice_counts=practice_counts_map.get(course_id, CoursePracticeStats()),
@@ -341,9 +358,27 @@ class ProgressService:
             overdue_counts_by_course = await self.study_plan_repo.get_overdue_item_counts_by_courses(
                 user_id=user_id, course_ids=course_ids, now=now
             )
-        exams_by_course = await self.exam_repo.list_upcoming_by_courses(
+        raw_exams_by_course = await self.exam_repo.list_upcoming_by_courses(
             user_id=user_id, course_ids=course_ids, from_dt=now
         )
+        submitted_presets_by_course: dict[uuid.UUID, set[str]] = {}
+        if self.question_repo is not None and hasattr(
+            self.question_repo, "get_submitted_exam_presets_by_courses"
+        ):
+            submitted_presets_by_course = (
+                await self.question_repo.get_submitted_exam_presets_by_courses(
+                    user_id=user_id, course_ids=course_ids
+                )
+            )
+        exams_by_course: dict[uuid.UUID, list[Exam]] = {
+            cid: [
+                e
+                for e in raw_exams_by_course.get(cid, [])
+                if is_exam_schedule(e)
+                and not is_submitted_system_exam(e, submitted_presets_by_course)
+            ]
+            for cid in course_ids
+        }
         practice_counts_by_course: Mapping[uuid.UUID, CoursePracticeStats | tuple[int, int]] = {}
         if self.question_repo is not None and hasattr(
             self.question_repo, "get_practice_completion_by_courses"
